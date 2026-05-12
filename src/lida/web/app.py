@@ -248,11 +248,6 @@ The user has uploaded one or more tabular datasets. For each goal, you must:
   ii)  Use only fields that exist in that dataset's summary.
   iii) Follow visualization best practices (bar charts, not pie; histograms for distributions; scatter for correlations; maps for lat/long).
   iv)  Each goal must be meaningful, distinct, and complementary to the others — together they should explore the dataset(s) from different angles.
-  v)   When a ``relationships`` block is provided, each row is a foreign key linking ``from_dataset.from_column`` to ``to_dataset.to_column``. Use this to:
-       - recognize FK columns as identifiers (don't plot raw IDs on their own — prefer human-readable categorical/numeric attributes),
-       - prefer goals that follow the join paths the schema actually supports (e.g. distributions of one dataset's attributes grouped by an FK to another, or counts of how many rows in dataset A reference each entity in dataset B),
-       - balance attention across both sides of important relationships.
-       Each goal still queries exactly one ``data_source``.
 
 Return a JSON code block.
 """
@@ -299,7 +294,6 @@ def _generate_cross_dataset_goals(
 
     summary_blocks = []
     valid_sources = []
-    relationships_block: list = []
     for entry in analyses:
         s = entry["summary"]
         valid_sources.append(s.file_name)
@@ -311,29 +305,13 @@ def _generate_cross_dataset_goals(
                 "fields": s.fields,
             }
         )
-        # Collect each FK edge once — outgoing entries cover the full graph;
-        # the incoming mirrors are for per-table awareness only.
-        for rel in entry.get("relationships") or []:
-            if rel.get("direction") != "out":
-                continue
-            relationships_block.append(
-                {
-                    "from_dataset": s.file_name,
-                    "from_column": rel.get("local_column"),
-                    "to_dataset": rel.get("other_dataset"),
-                    "to_column": rel.get("other_column"),
-                }
-            )
 
     n_summaries = len(summary_blocks)
     if n_summaries == 1:
         prefix = f"There is 1 dataset to explore. Generate {n_goals} insightful goals."
     else:
         prefix = f"There are {n_summaries} related datasets. Generate {n_goals} insightful goals that together cover the data well — distribute attention across the most informative datasets, not just the largest. Each goal queries exactly one dataset."
-    rel_text = ""
-    if relationships_block:
-        rel_text = f"\n\nForeign-key relationships between datasets (each row links ``from_dataset.from_column`` → ``to_dataset.to_column``):\n{relationships_block}"
-    user_prompt = f"{prefix}\n\nAvailable datasets (each goal's ``data_source`` MUST be one of these file_name values exactly: {valid_sources}):\n\n{summary_blocks}{rel_text}\n\n{CROSS_DATASET_FORMAT}"
+    user_prompt = f"{prefix}\n\nAvailable datasets (each goal's ``data_source`` MUST be one of these file_name values exactly: {valid_sources}):\n\n{summary_blocks}\n\n{CROSS_DATASET_FORMAT}"
     messages = [
         {"role": "system", "content": CROSS_DATASET_GOAL_SYSTEM},
         {"role": "user", "content": user_prompt},
@@ -426,6 +404,19 @@ def _generate_cross_dataset_goals(
 
     final.sort(key=lambda x: x["goal"].index)
     logger.info("goals: %d generated (%d via streaming, %d tokens)", len(final), len(streamed), token_state["count"])
+    if not final:
+        # LLM call returned but produced nothing parseable. Dump the response
+        # so we can see whether the model refused, returned an empty array,
+        # or emitted non-JSON; the streaming pipeline would otherwise complete
+        # silently with summary-only and the UI shows no goals card.
+        try:
+            full_text = response.text[0]["content"] if response.text else ""
+        except Exception:
+            full_text = "<unavailable>"
+        logger.warning(
+            "goals: empty result; n_summaries=%d, prompt_chars=%d, response_chars=%d, response_preview=%r",
+            n_summaries, len(user_prompt), len(full_text), full_text[:500],
+        )
     _emit(emit, "goals.ready", count=len(final))
     return final
 
