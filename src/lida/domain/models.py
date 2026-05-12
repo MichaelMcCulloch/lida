@@ -45,6 +45,10 @@ class Summary:
     dataset_description: str
     field_names: List[Any]
     fields: Optional[List[Any]] = None
+    # Foreign-key relationships from the source SQLite DB, when applicable.
+    # Each item: {"direction": "out"|"in", "local_column": str,
+    # "other_dataset": str, "other_column": str}.
+    relationships: Optional[List[Any]] = None
 
 
 @dataclass

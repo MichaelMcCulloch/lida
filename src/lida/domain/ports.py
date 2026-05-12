@@ -9,6 +9,7 @@ class ISummarizer(Protocol):
         data: Any,
         summary_method: str = "default",
         textgen_config: Optional[Any] = None,
+        relationships: Optional[List[Any]] = None,
     ) -> Summary: ...
 
 

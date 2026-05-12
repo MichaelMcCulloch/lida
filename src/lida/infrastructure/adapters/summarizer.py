@@ -17,6 +17,7 @@ You are an experienced data analyst that can annotate datasets. Your instruction
 i) ALWAYS generate the name of the dataset and the dataset_description
 ii) ALWAYS generate a field description.
 iii.) ALWAYS generate a semantic_type (a single word) for each field given its values e.g. company, city, number, supplier, location, gender, longitude, latitude, url, ip address, zip code, email, etc
+iv) If the input includes a ``relationships`` block, treat those columns as identifiers linking to another dataset: reflect that in the field's description (e.g. "foreign key referencing <other_dataset>.<other_column>") and choose a semantic_type that conveys it is an identifier (e.g. ``foreign_key``, ``id_reference``). Do NOT invent relationships that aren't listed.
 You must return an updated JSON dictionary without any preamble or explanation.
 """
 
@@ -139,10 +140,7 @@ class SummarizerAdapter(ISummarizer):
                     properties["max_size_bytes"] = int(sizes.max())
                     properties["mean_size_bytes"] = float(round(sizes.mean(), 2))
                 # Stand-in samples that describe shape without leaking content.
-                properties["samples"] = [
-                    f"<binary blob: {int(s)} bytes>"
-                    for s in sizes.head(min(n_samples, 3)).tolist()
-                ]
+                properties["samples"] = [f"<binary blob: {int(s)} bytes>" for s in sizes.head(min(n_samples, 3)).tolist()]
                 # nunique() on bytes is hashable but pointless for blobs; skip.
                 properties["num_unique_values"] = int(len(sizes))
                 properties["semantic_type"] = ""
@@ -212,6 +210,7 @@ class SummarizerAdapter(ISummarizer):
         data: Union[pd.DataFrame, str],
         summary_method: str = "default",
         textgen_config: Optional[TextGenerationConfig] = None,
+        relationships: Optional[List[Dict]] = None,
     ) -> Summary:
         if isinstance(data, str):
             file_name = data.split("/")[-1]
@@ -224,12 +223,17 @@ class SummarizerAdapter(ISummarizer):
 
         data_properties = self.get_column_properties(data)
 
-        base_summary = {
+        base_summary: Dict = {
             "name": file_name,
             "file_name": file_name,
             "dataset_description": "",
             "fields": data_properties,
         }
+        if relationships:
+            # Surfaced into the enrichment prompt so the LLM annotates FK
+            # columns as identifiers; also kept on the returned Summary so
+            # downstream cross-dataset goal generation can see the edges.
+            base_summary["relationships"] = relationships
 
         data_summary = base_summary
 
@@ -242,6 +246,8 @@ class SummarizerAdapter(ISummarizer):
                 "dataset_description": "",
                 "fields": data_properties,
             }
+            if relationships:
+                data_summary["relationships"] = relationships
 
         data_summary["field_names"] = data.columns.tolist()
         data_summary["file_name"] = file_name
@@ -253,4 +259,5 @@ class SummarizerAdapter(ISummarizer):
             dataset_description=data_summary.get("dataset_description", ""),
             field_names=data_summary.get("field_names", []),
             fields=data_summary.get("fields", []),
+            relationships=data_summary.get("relationships"),
         )

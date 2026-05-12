@@ -16,9 +16,7 @@ DEFAULT_BASE_URL = "http://localhost:4000"
 
 
 TokenSink = Callable[[str], None]
-_current_sink: contextvars.ContextVar[Optional[TokenSink]] = contextvars.ContextVar(
-    "lida_token_sink", default=None
-)
+_current_sink: contextvars.ContextVar[Optional[TokenSink]] = contextvars.ContextVar("lida_token_sink", default=None)
 
 
 @contextmanager

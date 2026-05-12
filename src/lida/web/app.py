@@ -27,6 +27,7 @@ from lida.utils import (
     is_sqlite_file,
     is_tar_archive,
     read_dataframe,
+    read_sqlite_foreign_keys,
     read_sqlite_tables,
 )
 
@@ -146,6 +147,7 @@ def summarize_and_visualize(
     emit: Optional[EmitFn] = None,
     chart_workers_cap: Optional[int] = None,
     n_goals: int = 5,
+    relationships: Optional[list] = None,
 ) -> dict:
     """Summarize one tabular file (and, in JSON mode only, run heuristic viz).
 
@@ -181,10 +183,13 @@ def summarize_and_visualize(
             file_name=display_name,
             summary_method="llm",
             textgen_config=textgen_config,
+            relationships=relationships,
         )
     logger.info("pipeline[%s]: summary ready (%d tokens)", display_name, summary_token_state["count"])
     _emit(emit, "summary.ready", file_name=display_name, summary=jsonable_encoder(summary))
     result = {"summary": summary, "data_filename": display_name, "file_path": file_location}
+    if relationships:
+        result["relationships"] = relationships
 
     if not run_visualize:
         return result
@@ -216,10 +221,7 @@ def summarize_and_visualize(
             max_workers = min(len(goals_with_code), max(1, cpu_budget))
             ctx = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as executor:
-                future_to_index = {
-                    executor.submit(execute_chart_worker, code, data_df, summary, "seaborn"): (i, goal)
-                    for i, goal, code in goals_with_code
-                }
+                future_to_index = {executor.submit(execute_chart_worker, code, data_df, summary, "seaborn"): (i, goal) for i, goal, code in goals_with_code}
                 rendered = []
                 for future in as_completed(future_to_index):
                     i, _ = future_to_index[future]
@@ -246,6 +248,11 @@ The user has uploaded one or more tabular datasets. For each goal, you must:
   ii)  Use only fields that exist in that dataset's summary.
   iii) Follow visualization best practices (bar charts, not pie; histograms for distributions; scatter for correlations; maps for lat/long).
   iv)  Each goal must be meaningful, distinct, and complementary to the others — together they should explore the dataset(s) from different angles.
+  v)   When a ``relationships`` block is provided, each row is a foreign key linking ``from_dataset.from_column`` to ``to_dataset.to_column``. Use this to:
+       - recognize FK columns as identifiers (don't plot raw IDs on their own — prefer human-readable categorical/numeric attributes),
+       - prefer goals that follow the join paths the schema actually supports (e.g. distributions of one dataset's attributes grouped by an FK to another, or counts of how many rows in dataset A reference each entity in dataset B),
+       - balance attention across both sides of important relationships.
+       Each goal still queries exactly one ``data_source``.
 
 Return a JSON code block.
 """
@@ -292,32 +299,41 @@ def _generate_cross_dataset_goals(
 
     summary_blocks = []
     valid_sources = []
+    relationships_block: list = []
     for entry in analyses:
         s = entry["summary"]
         valid_sources.append(s.file_name)
-        summary_blocks.append({
-            "data_source": s.file_name,
-            "name": s.name,
-            "description": s.dataset_description,
-            "fields": s.fields,
-        })
+        summary_blocks.append(
+            {
+                "data_source": s.file_name,
+                "name": s.name,
+                "description": s.dataset_description,
+                "fields": s.fields,
+            }
+        )
+        # Collect each FK edge once — outgoing entries cover the full graph;
+        # the incoming mirrors are for per-table awareness only.
+        for rel in entry.get("relationships") or []:
+            if rel.get("direction") != "out":
+                continue
+            relationships_block.append(
+                {
+                    "from_dataset": s.file_name,
+                    "from_column": rel.get("local_column"),
+                    "to_dataset": rel.get("other_dataset"),
+                    "to_column": rel.get("other_column"),
+                }
+            )
 
     n_summaries = len(summary_blocks)
     if n_summaries == 1:
-        prefix = (
-            f"There is 1 dataset to explore. Generate {n_goals} insightful goals."
-        )
+        prefix = f"There is 1 dataset to explore. Generate {n_goals} insightful goals."
     else:
-        prefix = (
-            f"There are {n_summaries} related datasets. Generate {n_goals} insightful goals "
-            f"that together cover the data well — distribute attention across the most "
-            f"informative datasets, not just the largest. Each goal queries exactly one dataset."
-        )
-    user_prompt = (
-        f"{prefix}\n\n"
-        f"Available datasets (each goal's ``data_source`` MUST be one of these file_name values "
-        f"exactly: {valid_sources}):\n\n{summary_blocks}\n\n{CROSS_DATASET_FORMAT}"
-    )
+        prefix = f"There are {n_summaries} related datasets. Generate {n_goals} insightful goals that together cover the data well — distribute attention across the most informative datasets, not just the largest. Each goal queries exactly one dataset."
+    rel_text = ""
+    if relationships_block:
+        rel_text = f"\n\nForeign-key relationships between datasets (each row links ``from_dataset.from_column`` → ``to_dataset.to_column``):\n{relationships_block}"
+    user_prompt = f"{prefix}\n\nAvailable datasets (each goal's ``data_source`` MUST be one of these file_name values exactly: {valid_sources}):\n\n{summary_blocks}{rel_text}\n\n{CROSS_DATASET_FORMAT}"
     messages = [
         {"role": "system", "content": CROSS_DATASET_GOAL_SYSTEM},
         {"role": "user", "content": user_prompt},
@@ -472,8 +488,14 @@ def _run_parallel_plots(
             summary, data_df = sources[ds]
             future = plot_pool.submit(
                 _run_plot_task,
-                goal.index, goal, summary, data_df, ds,
-                textgen_config, emit, chart_pool,
+                goal.index,
+                goal,
+                summary,
+                data_df,
+                ds,
+                textgen_config,
+                emit,
+                chart_pool,
             )
             plot_futures[goal.index] = future
 
@@ -811,6 +833,7 @@ async def generate_goal_stream(req: GoalWebRequest):
     ``complete``, ``done``. The frontend can consume both endpoints with the
     same SSE parser.
     """
+
     def run(emit: EmitFn) -> None:
         _run_goal_stream(req, emit)
 
@@ -944,7 +967,9 @@ def _run_goal_stream(req: GoalWebRequest, emit: EmitFn) -> None:
 
     logger.info(
         "goal stream: %d goals generated (%d tokens, %d streamed incrementally)",
-        len(goals), token_state["count"], streamed_count["n"],
+        len(goals),
+        token_state["count"],
+        streamed_count["n"],
     )
     # Final authoritative list — emitted after the adapter's own JSON parse,
     # which has more lenient cleanup than our streaming brace tracker.
@@ -1107,6 +1132,7 @@ async def _sse_streaming_response(run_sync: Callable[[EmitFn], None]):
 async def _stream_pipeline(saved_path: str, upload_filename: str, visualize: bool, n_goals: int):
     def run(emit: EmitFn) -> None:
         _run_streaming_pipeline(saved_path, upload_filename, visualize, n_goals, emit)
+
     async for chunk in _sse_streaming_response(run):
         yield chunk
 
@@ -1140,9 +1166,12 @@ def _run_streaming_pipeline(
     emit("stage", {"stage": "analyze", "status": "start", "label": "Analyzing dataset(s)"})
     try:
         analyses = _process_uploaded_file(
-            file_location, display_name, textgen_config,
+            file_location,
+            display_name,
+            textgen_config,
             run_visualize=False,  # streaming flow does goals/plots at the orchestrator level
-            emit=emit, n_goals=n_goals,
+            emit=emit,
+            n_goals=n_goals,
         )
     except Exception as exc:
         emit("stage", {"stage": "analyze", "status": "error", "message": str(exc)})
@@ -1202,10 +1231,7 @@ def _build_summary_only_payload(analyses: list, display_name: str) -> dict:
         "status": True,
         "is_database": True,
         "data_filename": display_name,
-        "tables": [
-            {k: v for k, v in entry.items() if k != "file_path"}
-            for entry in analyses
-        ],
+        "tables": [{k: v for k, v in entry.items() if k != "file_path"} for entry in analyses],
     }
 
 
@@ -1230,10 +1256,7 @@ def _build_full_payload(
         "status": True,
         "is_database": True,
         "data_filename": display_name,
-        "tables": [
-            {k: v for k, v in entry.items() if k != "file_path"}
-            for entry in analyses
-        ],
+        "tables": [{k: v for k, v in entry.items() if k != "file_path"} for entry in analyses],
         "goals": ordered_goals,
         "charts": ordered_charts,
     }
@@ -1296,6 +1319,7 @@ def _run_tables_in_parallel(
     run_visualize: bool,
     emit: Optional[EmitFn],
     n_goals: int = 5,
+    relationships_by_label: Optional[dict] = None,
 ) -> list:
     """Fan out summarize_and_visualize across multiple tables concurrently.
 
@@ -1303,6 +1327,10 @@ def _run_tables_in_parallel(
     ``label`` is the per-table name surfaced through table.started/done events.
     Concurrency is bounded by LIDA_TABLE_CONCURRENCY (default 4); per-table
     chart pools are sized to share CPU rather than oversubscribe.
+
+    ``relationships_by_label`` (optional) maps ``label`` → list of FK records
+    so that per-table summarization can be made aware of foreign keys. Only
+    populated for SQLite uploads.
     """
     n = len(units)
     if n == 0:
@@ -1311,9 +1339,12 @@ def _run_tables_in_parallel(
     chart_workers_cap = max(1, (os.cpu_count() or 4) // parallelism)
     logger.info(
         "pipeline: dispatching %d tables across %d workers (chart cap %d/table)",
-        n, parallelism, chart_workers_cap,
+        n,
+        parallelism,
+        chart_workers_cap,
     )
 
+    rels = relationships_by_label or {}
     results: dict = {}
 
     def worker(label: str, csv_path: str, display_filename: str) -> tuple:
@@ -1327,6 +1358,7 @@ def _run_tables_in_parallel(
                 emit=emit,
                 chart_workers_cap=chart_workers_cap,
                 n_goals=n_goals,
+                relationships=rels.get(label),
             )
             entry["table_name"] = label
             _emit(emit, "table.done", name=label)
@@ -1359,10 +1391,18 @@ def _sqlite_entries(
     emit: Optional[EmitFn] = None,
     n_goals: int = 5,
 ) -> list:
-    """Materialize each user table as a CSV, then run the standard pipeline per table."""
+    """Materialize each user table as a CSV, then run the standard pipeline per table.
+
+    Foreign-key declarations are extracted up-front and resolved into the
+    display filenames used as ``data_source`` downstream. Each per-table
+    summarizer call gets both outgoing and incoming references so the agent
+    sees how the table participates in the schema, and the cross-dataset goal
+    step gets the same edges via the returned entries.
+    """
     tables = read_sqlite_tables(file_location)
     if not tables:
         return []
+    fks_by_table = read_sqlite_foreign_keys(file_location)
     _emit(
         emit,
         "tables.detected",
@@ -1371,13 +1411,51 @@ def _sqlite_entries(
         names=list(tables.keys()),
     )
     stem, _ = os.path.splitext(db_filename)
+    table_to_data_source = {tn: f"{stem}__{tn}.csv" for tn in tables.keys()}
+
+    # Build per-table relationships in both directions, expressed in terms of
+    # the display filenames the rest of the pipeline uses as ``data_source``.
+    relationships_by_label: dict = {tn: [] for tn in tables.keys()}
+    for src_table, fks in fks_by_table.items():
+        if src_table not in tables:
+            continue  # source table was dropped (e.g., all-BLOB)
+        src_ds = table_to_data_source[src_table]
+        for fk in fks:
+            ref_table = fk["to_table"]
+            dst_ds = table_to_data_source.get(ref_table)
+            if dst_ds is None:
+                continue  # target table missing or dropped
+            relationships_by_label[src_table].append(
+                {
+                    "direction": "out",
+                    "local_column": fk["from"],
+                    "other_dataset": dst_ds,
+                    "other_column": fk["to_column"],
+                }
+            )
+            relationships_by_label[ref_table].append(
+                {
+                    "direction": "in",
+                    "local_column": fk["to_column"],
+                    "other_dataset": src_ds,
+                    "other_column": fk["from"],
+                }
+            )
+
     units = []
     for table_name, df in tables.items():
-        csv_filename = f"{stem}__{table_name}.csv"
+        csv_filename = table_to_data_source[table_name]
         csv_path = os.path.join(data_folder, csv_filename)
         df.to_csv(csv_path, index=False)
         units.append((table_name, csv_path, csv_filename))
-    return _run_tables_in_parallel(units, textgen_config, run_visualize, emit, n_goals=n_goals)
+    return _run_tables_in_parallel(
+        units,
+        textgen_config,
+        run_visualize,
+        emit,
+        n_goals=n_goals,
+        relationships_by_label=relationships_by_label,
+    )
 
 
 def _tar_entries(
@@ -1425,7 +1503,12 @@ def _tar_entries(
         _emit(emit, "table.started", name=base_name)
         try:
             sub_entries = _process_uploaded_file(
-                dest_path, base_name, textgen_config, run_visualize, emit=emit, n_goals=n_goals,
+                dest_path,
+                base_name,
+                textgen_config,
+                run_visualize,
+                emit=emit,
+                n_goals=n_goals,
             )
         except Exception as exc:
             logger.warning(f"Skipping tar entry {base_name}: {exc}")

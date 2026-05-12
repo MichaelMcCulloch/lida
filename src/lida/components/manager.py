@@ -1,5 +1,5 @@
 import logging
-from typing import List, Union
+from typing import Any, List, Optional, Union
 import pandas as pd
 from lida.llm_types import TextGenerator, TextGenerationConfig
 
@@ -83,16 +83,21 @@ class Manager(object):
         n_samples: int = 3,
         summary_method: str = "default",
         textgen_config: TextGenerationConfig = TextGenerationConfig(n=1, temperature=0),
+        relationships: Optional[List[Any]] = None,
     ) -> Summary:
         """
         Summarize data given a DataFrame or file path.
+
+        ``relationships`` (optional) carries foreign-key context, surfaced when
+        the dataset originates from a SQLite DB. Each item:
+        ``{"direction": "out"|"in", "local_column": str,
+        "other_dataset": str, "other_column": str}``.
         """
-        # ensure data is passed correctly. The old manager handled textgen checks here.
-        # We pass textgen_config to the app service method.
         return self.lida_app.summarize(
             data=data,
             summary_method=summary_method,
             textgen_config=textgen_config,
+            relationships=relationships,
         )
 
     def goals(

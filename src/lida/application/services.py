@@ -29,8 +29,14 @@ class LidaApplication:
         data: Any,
         summary_method: str = "default",
         textgen_config: Optional[Any] = None,
+        relationships: Optional[List[Any]] = None,
     ) -> Summary:
-        return self.summarizer.summarize(data, summary_method, textgen_config)
+        return self.summarizer.summarize(
+            data,
+            summary_method,
+            textgen_config,
+            relationships=relationships,
+        )
 
     def generate_goals(
         self,

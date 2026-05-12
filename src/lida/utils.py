@@ -130,12 +130,61 @@ def list_sqlite_tables(file_location: str) -> List[str]:
         return [row[0] for row in cur.fetchall()]
 
 
+def read_sqlite_foreign_keys(file_location: str) -> Dict[str, List[Dict[str, str]]]:
+    """Return outgoing foreign-key declarations per user-defined SQLite table.
+
+    Maps ``table_name`` → list of FK records, each shaped as:
+    ``{"from": <cleaned_local_column>, "to_table": <raw_referenced_table>,
+       "to_column": <cleaned_referenced_column>}``. Column names go through
+    ``clean_column_name`` so they line up with the DataFrames produced by
+    ``read_sqlite_tables``. Tables with no foreign keys are omitted.
+    """
+    fks: Dict[str, List[Dict[str, str]]] = {}
+    with sqlite3.connect(f"file:{file_location}?mode=ro", uri=True) as conn:
+        for name in list_sqlite_tables(file_location):
+            # PRAGMA foreign_key_list returns rows of
+            # (id, seq, table, from, to, on_update, on_delete, match).
+            rows = conn.execute(f'PRAGMA foreign_key_list("{name}")').fetchall()
+            if not rows:
+                continue
+            records: List[Dict[str, str]] = []
+            for r in rows:
+                local_col, ref_table, ref_col = r[3], r[2], r[4]
+                if not local_col or not ref_table:
+                    continue
+                records.append(
+                    {
+                        "from": clean_column_name(local_col),
+                        "to_table": ref_table,
+                        "to_column": clean_column_name(ref_col) if ref_col else "",
+                    }
+                )
+            if records:
+                fks[name] = records
+    return fks
+
+
 def read_sqlite_tables(file_location: str) -> Dict[str, pd.DataFrame]:
-    """Load every user table in a SQLite database into a dict of DataFrames (cleaned & sampled)."""
+    """Load every user table in a SQLite database into a dict of DataFrames (cleaned & sampled).
+
+    BLOB columns are omitted entirely — declared-type BLOBs are never selected,
+    so binary payloads (images, embeddings, serialized objects) don't reach the
+    summarizer or downstream LLM calls.
+    """
     tables: Dict[str, pd.DataFrame] = {}
     with sqlite3.connect(f"file:{file_location}?mode=ro", uri=True) as conn:
         for name in list_sqlite_tables(file_location):
-            df = pd.read_sql_query(f'SELECT * FROM "{name}"', conn)
+            # PRAGMA table_info returns (cid, name, type, notnull, dflt_value, pk).
+            cols = conn.execute(f'PRAGMA table_info("{name}")').fetchall()
+            non_blob = [c[1] for c in cols if "BLOB" not in (c[2] or "").upper()]
+            skipped = [c[1] for c in cols if "BLOB" in (c[2] or "").upper()]
+            if skipped:
+                logger.info(f"Omitting BLOB columns from table '{name}': {skipped}")
+            if not non_blob:
+                logger.info(f"Skipping table '{name}': all columns are BLOB.")
+                continue
+            column_list = ", ".join(f'"{c}"' for c in non_blob)
+            df = pd.read_sql_query(f'SELECT {column_list} FROM "{name}"', conn)
             df = clean_column_names(df)
             if len(df) > 4500:
                 logger.info(f"Sampling table '{name}' down from {len(df)} to 4500 rows.")
