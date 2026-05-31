@@ -1,8 +1,9 @@
 import os
 import ast
-import pytest
 
-PROJ_ROOT = os.path.join(os.path.dirname(__file__), "..", "lida")
+# Point at the actual package root (src/lida). The previous value ("../lida")
+# referenced a phantom directory, so every check below passed vacuously.
+PROJ_ROOT = os.path.join(os.path.dirname(__file__), "..", "src", "lida")
 
 
 def get_imports(file_path):
@@ -15,41 +16,52 @@ def get_imports(file_path):
     imports = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for n in node.names:
-                imports.append(n.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.append(node.module)
+            imports.extend(n.name for n in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
     return imports
 
 
+def _py_files(subdir):
+    root_dir = os.path.join(PROJ_ROOT, subdir)
+    assert os.path.isdir(root_dir), f"expected package dir missing: {root_dir}"
+    for root, _, files in os.walk(root_dir):
+        for file in files:
+            if file.endswith(".py"):
+                yield os.path.join(root, file)
+
+
 def test_domain_layer_independence():
-    """Domain layer should not import infrastructure, application, or components."""
-    domain_dir = os.path.join(PROJ_ROOT, "domain")
-    for root, _, files in os.walk(domain_dir):
-        for file in files:
-            if file.endswith(".py"):
-                file_path = os.path.join(root, file)
-                imports = get_imports(file_path)
-                for imp in imports:
-                    assert "lida.infrastructure" not in imp
-                    assert "lida.application" not in imp
-                    assert "lida.components" not in imp
+    """The domain is the dependency sink: it imports nothing from the outer layers."""
+    forbidden = ("lida.infrastructure", "lida.application", "lida.components", "lida.web")
+    scanned = 0
+    for path in _py_files("domain"):
+        scanned += 1
+        for imp in get_imports(path):
+            for bad in forbidden:
+                assert bad not in imp, f"{os.path.basename(path)} imports outer layer: {imp}"
+    assert scanned > 0, "no domain files scanned — package layout regression"
 
 
-def test_application_layer_independence():
-    """Application layer should not import infrastructure concrete classes (loosely enforced)."""
-    # LidaApp might import lida.infrastructure IF it needs to instantiate something (bad practice but maybe allowed in transition).
-    # But ideally LidaApp only depends on ports.
-    # LidaApp.py imports lida.domain.ports
-    # It should NOT import lida.infrastructure
+def test_domain_free_of_delivery_frameworks():
+    """Domain models/ports stay free of web and LLM frameworks (delivery/infra concerns)."""
+    forbidden = ("fastapi", "uvicorn", "litellm", "openai")
+    for path in _py_files("domain"):
+        for imp in get_imports(path):
+            assert not any(imp == f or imp.startswith(f + ".") for f in forbidden), (
+                f"{os.path.basename(path)} imports a delivery/infra framework: {imp}"
+            )
 
-    app_dir = os.path.join(PROJ_ROOT, "application")
-    for root, _, files in os.walk(app_dir):
-        for file in files:
-            if file.endswith(".py"):
-                file_path = os.path.join(root, file)
-                imports = get_imports(file_path)
-                for imp in imports:
-                    if "lida.infrastructure" in imp:
-                        pytest.fail(f"Application layer file {file} imports infrastructure: {imp}")
+
+def test_adapters_depend_on_domain():
+    """Each adapter implements a domain port, so it must reference lida.domain."""
+    scanned = 0
+    for path in _py_files("infrastructure/adapters"):
+        if os.path.basename(path) == "__init__.py":
+            continue
+        scanned += 1
+        imports = get_imports(path)
+        assert any("lida.domain" in imp for imp in imports), (
+            f"adapter {os.path.basename(path)} does not depend on lida.domain"
+        )
+    assert scanned > 0, "no adapters scanned — package layout regression"

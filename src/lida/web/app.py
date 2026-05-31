@@ -21,11 +21,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 from lida.utils import (
-    adapt_messages_for_provider,
-    clean_code_snippet,
     is_gzip_file,
     is_sqlite_file,
     is_tar_archive,
+    parse_llm_json,
     read_dataframe,
     read_sqlite_foreign_keys,
     read_sqlite_tables,
@@ -36,13 +35,7 @@ from ..datamodel import (
     GoalWebRequest,
     SummaryUrlRequest,
     TextGenerationConfig,
-    VisualizeEditWebRequest,
-    VisualizeEvalWebRequest,
-    VisualizeExplainWebRequest,
-    VisualizeRecommendRequest,
-    VisualizeRepairWebRequest,
     VisualizeWebRequest,
-    InfographicsRequest,
 )
 from ..components import Manager
 
@@ -316,8 +309,6 @@ def _generate_cross_dataset_goals(
         {"role": "system", "content": CROSS_DATASET_GOAL_SYSTEM},
         {"role": "user", "content": user_prompt},
     ]
-    messages = adapt_messages_for_provider(messages, textgen.provider)
-
     parser = _GoalStreamParser()
     streamed: list = []
     token_state = {"count": 0, "started_at": time.time()}
@@ -372,35 +363,32 @@ def _generate_cross_dataset_goals(
             return streamed
         raise
 
-    # Reconcile: re-parse the full response in case streaming missed any goals
-    # (rare — the streaming parser is robust to chunk boundaries).
+    # Reconcile: re-parse the full response in case streaming missed any goals.
     final = list(streamed)
+    full_text = response.text[0]["content"] if response.text else ""
     try:
-        full_text = response.text[0]["content"] if response.text else ""
-        json_str = clean_code_snippet(full_text)
-        parsed = json.loads(json_str)
-        if isinstance(parsed, dict):
-            parsed = [parsed]
-        seen = {item["goal"].index for item in final}
-        for i, item in enumerate(parsed):
-            if i in seen:
-                continue
-            ds = item.get("data_source") or valid_sources[0]
-            if ds not in valid_sources:
-                ds = valid_sources[0]
-            try:
-                goal = DomainGoal(
-                    question=item.get("question", ""),
-                    visualization=item.get("visualization", ""),
-                    rationale=item.get("rationale", ""),
-                    index=i,
-                )
-            except Exception:
-                continue
-            final.append({"goal": goal, "data_source": ds})
-            _emit(emit, "goal.ready", index=i, data_source=ds, goal=jsonable_encoder(goal))
-    except (json.JSONDecodeError, KeyError, AttributeError) as exc:
+        parsed = parse_llm_json(full_text, "goals")
+    except ValueError as exc:
         logger.warning("goal final-parse fallback: %s", exc)
+        parsed = []
+    seen = {item["goal"].index for item in final}
+    for i, item in enumerate(parsed):
+        if i in seen:
+            continue
+        ds = item.get("data_source") or valid_sources[0]
+        if ds not in valid_sources:
+            ds = valid_sources[0]
+        try:
+            goal = DomainGoal(
+                question=item.get("question", ""),
+                visualization=item.get("visualization", ""),
+                rationale=item.get("rationale", ""),
+                index=i,
+            )
+        except Exception:
+            continue
+        final.append({"goal": goal, "data_source": ds})
+        _emit(emit, "goal.ready", index=i, data_source=ds, goal=jsonable_encoder(goal))
 
     final.sort(key=lambda x: x["goal"].index)
     logger.info("goals: %d generated (%d via streaming, %d tokens)", len(final), len(streamed), token_state["count"])
@@ -640,139 +628,6 @@ async def visualize_data(req: VisualizeWebRequest) -> dict:
         return {
             "status": False,
             "message": f"Error generating visualization goals. {str(exception_error)}",
-        }
-
-
-@api.post("/visualize/edit")
-async def edit_visualization(req: VisualizeEditWebRequest) -> dict:
-    """Given a visualization code, and a goal, generate a new visualization"""
-    try:
-        textgen_config = req.textgen_config if req.textgen_config else TextGenerationConfig()
-        charts = lida.edit(
-            code=req.code,
-            summary=req.summary,
-            instructions=req.instructions,
-            textgen_config=textgen_config,
-            library=req.library,
-            return_error=True,
-        )
-
-        if len(charts) == 0:
-            return {"status": False, "message": "No charts generated"}
-        return {
-            "status": True,
-            "charts": charts,
-            "message": "Successfully edited charts.",
-        }
-
-    except Exception as exception_error:
-        logger.error(f"Error generating visualization edits: {str(exception_error)}")
-        logger.debug(traceback.format_exc())
-        return {"status": False, "message": "Error generating visualization edits."}
-
-
-@api.post("/visualize/repair")
-async def repair_visualization(req: VisualizeRepairWebRequest) -> dict:
-    """Given a visualization goal and some feedback, generate a new visualization that addresses the feedback"""
-
-    try:
-        textgen_config = req.textgen_config if req.textgen_config else TextGenerationConfig()
-        charts = lida.repair(
-            code=req.code,
-            feedback=req.feedback,
-            goal=req.goal,
-            summary=req.summary,
-            textgen_config=textgen_config,
-            library=req.library,
-            return_error=True,
-        )
-
-        if len(charts) == 0:
-            return {"status": False, "message": "No charts generated"}
-        return {
-            "status": True,
-            "charts": charts,
-            "message": "Successfully generated chart repairs",
-        }
-
-    except Exception as exception_error:
-        logger.error(f"Error generating visualization repairs: {str(exception_error)}")
-        return {"status": False, "message": "Error generating visualization repairs."}
-
-
-@api.post("/visualize/explain")
-async def explain_visualization(req: VisualizeExplainWebRequest) -> dict:
-    """Given a visualization code, provide an explanation of the code"""
-    textgen_config = req.textgen_config if req.textgen_config else TextGenerationConfig(n=1, temperature=0)
-    try:
-        explanations = lida.explain(code=req.code, textgen_config=textgen_config, library=req.library)
-        return {
-            "status": True,
-            "explanations": explanations[0],
-            "message": "Successfully generated explanations",
-        }
-
-    except Exception as exception_error:
-        logger.error(f"Error generating visualization explanation: {str(exception_error)}")
-        return {
-            "status": False,
-            "message": "Error generating visualization explanation.",
-        }
-
-
-@api.post("/visualize/evaluate")
-async def evaluate_visualization(req: VisualizeEvalWebRequest) -> dict:
-    """Given a visualization code, provide an evaluation of the code"""
-
-    try:
-        textgen_config = req.textgen_config if req.textgen_config else TextGenerationConfig(n=1, temperature=0)
-        evaluations = lida.evaluate(
-            code=req.code,
-            goal=req.goal,
-            textgen_config=textgen_config,
-            library=req.library,
-        )[0]
-        return {
-            "status": True,
-            "evaluations": evaluations,
-            "message": "Successfully generated evaluation",
-        }
-
-    except Exception as exception_error:
-        logger.error(f"Error generating visualization evaluation: {str(exception_error)}")
-        return {
-            "status": False,
-            "message": f"Error generating visualization evaluation. {str(exception_error)}",
-        }
-
-
-@api.post("/visualize/recommend")
-async def recommend_visualization(req: VisualizeRecommendRequest) -> dict:
-    """Given a dataset summary, generate a visualization recommendations"""
-
-    try:
-        textgen_config = req.textgen_config if req.textgen_config else TextGenerationConfig()
-        charts = lida.recommend(
-            summary=req.summary,
-            code=req.code,
-            textgen_config=textgen_config,
-            library=req.library,
-            return_error=True,
-        )
-
-        if len(charts) == 0:
-            return {"status": False, "message": "No charts generated"}
-        return {
-            "status": True,
-            "charts": charts,
-            "message": "Successfully generated chart recommendation",
-        }
-
-    except Exception as exception_error:
-        logger.error(f"Error generating visualization recommendation: {str(exception_error)}")
-        return {
-            "status": False,
-            "message": "Error generating visualization recommendation.",
         }
 
 
@@ -1177,8 +1032,7 @@ def _run_streaming_pipeline(
     # Build a normalized list of analysis entries for downstream phases.
     # Per-file callers may wrap with table_name; flatten.
     if not visualize:
-        complete_payload = _build_summary_only_payload(analyses, display_name)
-        emit("complete", {"data": jsonable_encoder(complete_payload)})
+        emit("complete", {"data": jsonable_encoder(_build_payload(analyses, display_name))})
         logger.info("pipeline: emitted complete event (summary-only)")
         return
 
@@ -1192,8 +1046,7 @@ def _run_streaming_pipeline(
     emit("stage", {"stage": "goals", "status": "done", "n_goals": len(goals_with_source)})
 
     if not goals_with_source:
-        complete_payload = _build_summary_only_payload(analyses, display_name)
-        emit("complete", {"data": jsonable_encoder(complete_payload)})
+        emit("complete", {"data": jsonable_encoder(_build_payload(analyses, display_name))})
         return
 
     # Phase 3: visualize (1:1 plots, parallel)
@@ -1205,52 +1058,37 @@ def _run_streaming_pipeline(
         raise
     emit("stage", {"stage": "visualize", "status": "done", "n_charts": len(chart_results)})
 
-    complete_payload = _build_full_payload(analyses, display_name, goals_with_source, chart_results)
-    emit("complete", {"data": jsonable_encoder(complete_payload)})
+    emit("complete", {"data": jsonable_encoder(_build_payload(analyses, display_name, goals_with_source, chart_results))})
     logger.info("pipeline: emitted complete event")
 
 
-def _build_summary_only_payload(analyses: list, display_name: str) -> dict:
-    if len(analyses) == 1 and "table_name" not in analyses[0]:
-        entry = analyses[0]
-        return {
-            "status": True,
-            "summary": entry["summary"],
-            "data_filename": entry["data_filename"],
-        }
-    return {
-        "status": True,
-        "is_database": True,
-        "data_filename": display_name,
-        "tables": [{k: v for k, v in entry.items() if k != "file_path"} for entry in analyses],
-    }
-
-
-def _build_full_payload(
+def _build_payload(
     analyses: list,
     display_name: str,
-    goals_with_source: list,
-    chart_results: dict,
+    goals_with_source: Optional[list] = None,
+    chart_results: Optional[dict] = None,
 ) -> dict:
-    ordered_goals = [g["goal"] for g in goals_with_source]
-    ordered_charts = [chart_results[g["goal"].index] for g in goals_with_source if g["goal"].index in chart_results]
-    if len(analyses) == 1 and "table_name" not in analyses[0]:
+    """Build the complete SSE response payload, with optional post-analysis data."""
+    single = len(analyses) == 1 and "table_name" not in analyses[0]
+    base: dict = {"status": True}
+    if single:
         entry = analyses[0]
-        return {
-            "status": True,
-            "summary": entry["summary"],
-            "data_filename": entry["data_filename"],
-            "goals": ordered_goals,
-            "charts": ordered_charts,
-        }
-    return {
-        "status": True,
-        "is_database": True,
-        "data_filename": display_name,
-        "tables": [{k: v for k, v in entry.items() if k != "file_path"} for entry in analyses],
-        "goals": ordered_goals,
-        "charts": ordered_charts,
-    }
+        base.update(summary=entry["summary"], data_filename=entry["data_filename"])
+    else:
+        base.update(
+            is_database=True,
+            data_filename=display_name,
+            tables=[{k: v for k, v in e.items() if k != "file_path"} for e in analyses],
+        )
+    if goals_with_source:
+        base["goals"] = [g["goal"] for g in goals_with_source]
+    if chart_results:
+        base["charts"] = [
+            chart_results[g["goal"].index]
+            for g in goals_with_source
+            if g["goal"].index in chart_results
+        ]
+    return base
 
 
 def _decompress_if_gzipped(saved_path: str, original_filename: str) -> tuple[str, str]:
@@ -1573,32 +1411,6 @@ async def upload_file_via_url(req: SummaryUrlRequest) -> dict:
         logger.error(f"Error processing file from URL: {str(exception_error)}")
         logger.debug(traceback.format_exc())
         return {"status": False, "message": "Error processing file."}
-
-
-# convert image to infographics
-
-
-@api.post("/infographer")
-async def generate_infographics(req: InfographicsRequest) -> dict:
-    """Generate infographics using the peacasso package"""
-    try:
-        result = lida.infographics(
-            visualization=req.visualization,
-            n=req.n,
-            style_prompt=req.style_prompt,
-            # return_pil=req.return_pil
-        )
-        return {
-            "status": True,
-            "result": result,
-            "message": "Successfully generated infographics",
-        }
-    except Exception as exception_error:
-        logger.error(f"Error generating infographics: {str(exception_error)}")
-        return {
-            "status": False,
-            "message": f"Error generating infographics. {str(exception_error)}",
-        }
 
 
 @api.get("/models")

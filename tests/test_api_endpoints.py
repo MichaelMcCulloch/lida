@@ -11,26 +11,17 @@ from lida.web.app import app
 
 client = TestClient(app)
 
+# The HTTP API is mounted under this prefix (see app.mount("/api/v1", api)).
+API = "/api/v1"
+
 
 @pytest.fixture
 def mock_lida():
     with patch("lida.web.app.lida") as mock:
-        # Configuration matches what api expects
         # Visualization
         mock.visualize.return_value = [{"raster": "base64encoded", "spec": {}, "status": True}]
-        mock.edit.return_value = [{"raster": "base64encoded", "spec": {}, "status": True}]
-        mock.repair.return_value = [{"raster": "base64encoded", "spec": {}, "status": True}]
-        mock.recommend.return_value = [{"raster": "base64encoded", "spec": {}, "status": True}]
-
-        # Explanation
-        mock.explain.return_value = [[{"section": "overview", "text": "explanation"}]]
-
-        # Evaluation
-        mock.evaluate.return_value = [[{"dimension": "reliability", "score": 10}]]
 
         # Goals
-        # Determine if Goal is an object or dict. app.py returns "data": goals
-        # Usually list of Goal objects.
         mock_goal = MagicMock()
         mock_goal.question = "Test Question"
         mock_goal.visualization = "bar chart"
@@ -39,7 +30,6 @@ def mock_lida():
         mock.goals.return_value = [mock_goal]
 
         # Summary
-        # app.py expects lida.summarize -> summary object
         mock_summary = MagicMock()
         mock_summary.name = "test_data.csv"
         mock_summary.file_name = "test_data.csv"
@@ -47,9 +37,6 @@ def mock_lida():
         mock_summary.fields = []
         mock_summary.field_names = ["col1"]
         mock.summarize.return_value = mock_summary
-
-        # Infographics
-        mock.infographics.return_value = {"images": ["base64encoded"]}
 
         yield mock
 
@@ -65,7 +52,7 @@ def mock_textgen():
 
 def test_list_models():
     """Test the /models endpoint"""
-    response = client.get("/api/models")
+    response = client.get(f"{API}/models")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] is True
@@ -80,7 +67,7 @@ def test_generate_text(mock_textgen):
         "model": "gemini-3-flash-preview",
         "provider": "google",
     }
-    response = client.post("/api/text/generate", json=payload)
+    response = client.post(f"{API}/text/generate", json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] is True
@@ -105,7 +92,7 @@ def test_visualize_goals(mock_lida):
             "provider": "google",
         },
     }
-    response = client.post("/api/goal", json=payload)
+    response = client.post(f"{API}/goal", json=payload)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] is True
@@ -135,134 +122,9 @@ def test_visualize_data(mock_lida):
             "provider": "google",
         },
     }
-    response = client.post("/api/visualize", json=payload)
+    response = client.post(f"{API}/visualize", json=payload)
     assert response.status_code == 200
     # app.py returns {"status": True, "charts": ...}
-    data = response.json()
-    assert data["status"] is True
-    assert "charts" in data
-
-
-def test_visualize_edit(mock_lida):
-    """Test visualization editing"""
-    payload = {
-        "summary": {
-            "name": "test_data.csv",
-            "file_name": "test_data.csv",
-            "dataset_description": "A test dataset",
-            "fields": [],
-            "field_names": ["col1", "col2"],
-        },
-        "code": "import matplotlib.pyplot as plt\nplt.plot([1,2,3])",
-        "instructions": "Change color to red",
-        "library": "matplotlib",
-        "textgen_config": {
-            "n": 1,
-            "model": "gemini-3-flash-preview",
-            "provider": "google",
-        },
-    }
-    response = client.post("/api/visualize/edit", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] is True
-    assert "charts" in data
-
-
-def test_visualize_explain(mock_lida):
-    """Test visualization explanation"""
-    payload = {
-        "code": "import matplotlib.pyplot as plt\nplt.plot([1,2,3])",
-        "library": "matplotlib",
-        "textgen_config": {
-            "n": 1,
-            "model": "gemini-3-flash-preview",
-            "provider": "google",
-        },
-    }
-    response = client.post("/api/visualize/explain", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] is True
-    assert "explanations" in data
-
-
-def test_visualize_evaluate(mock_lida):
-    """Test visualization evaluation"""
-    payload = {
-        "code": "import matplotlib.pyplot as plt\nplt.plot([1,2,3])",
-        "goal": {
-            "question": "Plot something",
-            "visualization": "line chart",
-            "rationale": "...",
-            "index": 0,
-        },
-        "library": "matplotlib",
-        "textgen_config": {
-            "n": 1,
-            "model": "gemini-3-flash-preview",
-            "provider": "google",
-        },
-    }
-    response = client.post("/api/visualize/evaluate", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] is True
-    assert "evaluations" in data
-
-
-def test_visualize_recommend(mock_lida):
-    """Test visualization recommendation"""
-    payload = {
-        "summary": {
-            "name": "test_data.csv",
-            "file_name": "test_data.csv",
-            "dataset_description": "A test dataset",
-            "fields": [],
-            "field_names": ["col1", "col2"],
-        },
-        "code": "import matplotlib.pyplot as plt\nplt.plot([1,2,3])",
-        "library": "matplotlib",
-        "textgen_config": {
-            "n": 1,
-            "model": "gemini-3-flash-preview",
-            "provider": "google",
-        },
-    }
-    response = client.post("/api/visualize/recommend", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] is True
-    assert "charts" in data
-
-
-def test_visualize_repair(mock_lida):
-    """Test visualization repair"""
-    payload = {
-        "feedback": "Fix the syntax error",
-        "code": "import matplotlib.pyplot as plt\nplt.plot([1,2,3)",
-        "goal": {
-            "question": "Plot something",
-            "visualization": "line chart",
-            "rationale": "...",
-            "index": 0,
-        },
-        "summary": {
-            "name": "test_data.csv",
-            "file_name": "test_data.csv",
-            "dataset_description": "A test dataset",
-            "fields": [],
-            "field_names": ["col1", "col2"],
-        },
-        "library": "matplotlib",
-        "textgen_config": {
-            "n": 1,
-            "model": "gemini-3-flash-preview",
-            "provider": "google",
-        },
-    }
-    response = client.post("/api/visualize/repair", json=payload)
-    assert response.status_code == 200
     data = response.json()
     assert data["status"] is True
     assert "charts" in data
@@ -276,19 +138,9 @@ def test_summarize_upload(tmp_path, mock_lida):
 
     with open(d, "rb") as f:
         # The endpoint expects 'file' in multipart/form-data
-        response = client.post("/api/summarize", files={"file": ("data.csv", f, "text/csv")})
+        response = client.post(f"{API}/summarize", files={"file": ("data.csv", f, "text/csv")})
 
     assert response.status_code == 200
     data = response.json()
     assert data["status"] is True
     assert "summary" in data
-
-
-def test_infographics(mock_lida):
-    """Test infographics generation"""
-    payload = {"visualization": "base64encodedimage", "n": 1, "style_prompt": "pop art"}
-    response = client.post("/api/infographer", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] is True
-    assert "result" in data

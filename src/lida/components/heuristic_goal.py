@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 import itertools
 import logging
 from lida.datamodel import Goal, Summary, Persona
@@ -12,156 +12,100 @@ class HeuristicGoalExplorer:
     def __init__(self) -> None:
         pass
 
-    def generate(self, summary: Summary, n: int = 5, persona: Persona = None) -> List[Goal]:
-        """Generate goals given a summary of data using rules."""
+    def generate(self, summary: Summary, n: int = 5, persona: Optional[Persona] = None) -> List[Goal]:
+        """Generate goals from a data summary using Grammar-of-Graphics rules (no LLM)."""
 
-        goals = []
-        fields = summary.fields if summary.fields else []
+        fields = summary.fields or []
 
-        # Classify fields by type
-        numeric_fields = [f for f in fields if f["properties"].get("dtype") == "number"]
-        categorical_fields = [f for f in fields if f["properties"].get("dtype") in ["category", "string", "boolean"]]
-        date_fields = [f for f in fields if f["properties"].get("dtype") == "date"]
+        def name(f):
+            return f["column"]
 
-        # Rule 1: Univariate - Numeric Distribution (Histogram)
-        for field in numeric_fields:
-            col = field["column"]
-            goals.append(
-                Goal(
-                    question=f"What is the distribution of {col}?",
-                    visualization=f"histogram of {col}",
-                    rationale=f"Visualize the distribution of {col} to see the spread and skew of values.",
-                    index=len(goals),
-                )
-            )
+        def nunique(f):
+            return f["properties"].get("num_unique_values", 100)
 
-        # Rule 2: Univariate - Categorical Count (Bar Chart)
-        for field in categorical_fields:
-            if field["properties"].get("num_unique_values", 100) < 20:  # Only if readable
-                col = field["column"]
-                goals.append(
-                    Goal(
-                        question=f"What is the frequency of each category in {col}?",
-                        visualization=f"bar chart of {col}",
-                        rationale=f"Determine which categories in {col} are most frequent.",
-                        index=len(goals),
-                    )
-                )
+        def dtype(f):
+            return f["properties"].get("dtype")
 
-        # Rule 3: Time Series (Line Chart)
-        if date_fields and numeric_fields:
-            date_col = date_fields[0]["column"]
-            for num_col in numeric_fields[:2]:  # Limit to first 2 numeric fields to avoid explosion
-                col = num_col["column"]
-                goals.append(
-                    Goal(
-                        question=f"How does {col} change over time?",
-                        visualization=f"line chart of {col} by {date_col}",
-                        rationale=f"Observe trends in {col} over {date_col}.",
-                        index=len(goals),
-                    )
-                )
+        nums = [f for f in fields if dtype(f) == "number"]
+        cats = [f for f in fields if dtype(f) in ("category", "string", "boolean")]
+        dates = [f for f in fields if dtype(f) == "date"]
 
-        # Rule 4: Bivariate - Correlation (Scatter Plot) - Combinatorial
-        # "Take all the headings and produce a scatter plot for each pair of headings."
-        if len(numeric_fields) >= 2:
-            # Generate all unique pairs
-            for col1_field, col2_field in itertools.combinations(numeric_fields, 2):
-                col1 = col1_field["column"]
-                col2 = col2_field["column"]
-                goals.append(
-                    Goal(
-                        question=f"What is the relationship between {col1} and {col2}?",
-                        visualization=f"scatter plot of {col1} vs {col2}",
-                        rationale=f"Investigate if there is a correlation between {col1} and {col2}.",
-                        index=len(goals),
-                    )
-                )
+        specs: List[tuple] = []
 
-        # Rule 5: Bivariate - Categorical vs Numeric (Bar Chart / Box Plot)
-        if categorical_fields and numeric_fields:
-            if len(categorical_fields) > 0 and len(numeric_fields) > 0:
-                cat_col = categorical_fields[0]["column"]
-                num_col = numeric_fields[0]["column"]
-                if categorical_fields[0]["properties"].get("num_unique_values", 100) < 20:
-                    goals.append(
-                        Goal(
-                            question=f"How does {num_col} vary by {cat_col}?",
-                            visualization=f"bar chart of {num_col} by {cat_col}",
-                            rationale=f"Compare the average {num_col} across different {cat_col} groups.",
-                            index=len(goals),
-                        )
-                    )
+        def add(question, visualization, rationale):
+            specs.append((question, visualization, rationale))
 
-        # Rule 6: Multivariate Scatter (Hue) - 2 Numeric + 1 Categorical
-        if len(numeric_fields) >= 2 and len(categorical_fields) >= 1:
-            col1 = numeric_fields[0]["column"]
-            col2 = numeric_fields[1]["column"]
-            cat_col = categorical_fields[0]["column"]
-            if categorical_fields[0]["properties"].get("num_unique_values", 100) < 10:  # Limit colors
-                goals.append(
-                    Goal(
-                        question=f"What is the relationship between {col1} and {col2}, colored by {cat_col}?",
-                        visualization=f"scatter plot of {col1} vs {col2} colored by {cat_col}",
-                        rationale=f"Visualize correlation between {col1} and {col2} with {cat_col} context.",
-                        index=len(goals),
-                    )
-                )
+        # Rule 1: Univariate numeric distribution (histogram)
+        for f in nums:
+            c = name(f)
+            add(f"What is the distribution of {c}?",
+                f"histogram of {c}",
+                f"Visualize the distribution of {c} to see the spread and skew of values.")
 
-        # Rule 7: Bubble Chart - 3 Numeric
-        if len(numeric_fields) >= 3:
-            col1 = numeric_fields[0]["column"]
-            col2 = numeric_fields[1]["column"]
-            col3 = numeric_fields[2]["column"]
-            goals.append(
-                Goal(
-                    question=f"What is the relationship between {col1}, {col2} (size: {col3})?",
-                    visualization=f"bubble chart of {col1} vs {col2} sized by {col3}",
-                    rationale=f"Explore the interaction of {col1}, {col2} and {col3}.",
-                    index=len(goals),
-                )
-            )
+        # Rule 2: Univariate categorical count (bar chart), only if readable
+        for f in cats:
+            if nunique(f) < 20:
+                c = name(f)
+                add(f"What is the frequency of each category in {c}?",
+                    f"bar chart of {c}",
+                    f"Determine which categories in {c} are most frequent.")
 
-        # Rule 8: Global Correlation Heatmap - 3+ Numeric
-        if len(numeric_fields) >= 3:
-            goals.append(
-                Goal(
-                    question="What are the correlations between all numeric variables?",
-                    visualization="correlation heatmap of numeric variables",
-                    rationale="Overview of all pairwise correlations.",
-                    index=len(goals),
-                )
-            )
+        # Rule 3: Time series (line chart), first 2 numerics to avoid explosion
+        if dates and nums:
+            d = name(dates[0])
+            for f in nums[:2]:
+                c = name(f)
+                add(f"How does {c} change over time?",
+                    f"line chart of {c} by {d}",
+                    f"Observe trends in {c} over {d}.")
 
-        # Rule 9: Nested Box Plot - 1 Numeric + 2 Categorical
-        if len(numeric_fields) >= 1 and len(categorical_fields) >= 2:
-            num_col = numeric_fields[0]["column"]
-            cat1 = categorical_fields[0]["column"]
-            cat2 = categorical_fields[1]["column"]
-            if categorical_fields[1]["properties"].get("num_unique_values", 100) < 10:
-                goals.append(
-                    Goal(
-                        question=f"Distribution of {num_col} by {cat1} grouped by {cat2}?",
-                        visualization=f"box plot of {num_col} by {cat1} grouped by {cat2}",
-                        rationale="Detailed distribution analysis across subgroups.",
-                        index=len(goals),
-                    )
-                )
+        # Rule 4: Bivariate correlation (scatter) for every numeric pair
+        for a, b in itertools.combinations(nums, 2):
+            c1, c2 = name(a), name(b)
+            add(f"What is the relationship between {c1} and {c2}?",
+                f"scatter plot of {c1} vs {c2}",
+                f"Investigate if there is a correlation between {c1} and {c2}.")
 
-        # Rule 10: Stacked Bar Chart - 2 Categorical
-        if len(categorical_fields) >= 2:
-            cat1 = categorical_fields[0]["column"]
-            cat2 = categorical_fields[1]["column"]
-            if categorical_fields[0]["properties"].get("num_unique_values", 100) < 20 and categorical_fields[1]["properties"].get("num_unique_values", 100) < 10:
-                goals.append(
-                    Goal(
-                        question=f"Count of {cat1} stacked by {cat2}?",
-                        visualization=f"stacked bar chart of {cat1} stack by {cat2}",
-                        rationale=f"Compare proportions of {cat2} within {cat1}.",
-                        index=len(goals),
-                    )
-                )
+        # Rule 5: Categorical vs numeric (bar chart)
+        if cats and nums and nunique(cats[0]) < 20:
+            cc, nc = name(cats[0]), name(nums[0])
+            add(f"How does {nc} vary by {cc}?",
+                f"bar chart of {nc} by {cc}",
+                f"Compare the average {nc} across different {cc} groups.")
 
-        # Shuffle or prioritize? For now, just slice
-        # Ideally we score them, but this is a heuristic "dumber" version.
+        # Rule 6: Multivariate scatter with hue (2 numeric + 1 categorical)
+        if len(nums) >= 2 and cats and nunique(cats[0]) < 10:
+            c1, c2, cc = name(nums[0]), name(nums[1]), name(cats[0])
+            add(f"What is the relationship between {c1} and {c2}, colored by {cc}?",
+                f"scatter plot of {c1} vs {c2} colored by {cc}",
+                f"Visualize correlation between {c1} and {c2} with {cc} context.")
+
+        # Rule 7: Bubble chart (3 numeric)
+        if len(nums) >= 3:
+            c1, c2, c3 = name(nums[0]), name(nums[1]), name(nums[2])
+            add(f"What is the relationship between {c1}, {c2} (size: {c3})?",
+                f"bubble chart of {c1} vs {c2} sized by {c3}",
+                f"Explore the interaction of {c1}, {c2} and {c3}.")
+
+        # Rule 8: Global correlation heatmap (3+ numeric)
+        if len(nums) >= 3:
+            add("What are the correlations between all numeric variables?",
+                "correlation heatmap of numeric variables",
+                "Overview of all pairwise correlations.")
+
+        # Rule 9: Nested box plot (1 numeric + 2 categorical)
+        if nums and len(cats) >= 2 and nunique(cats[1]) < 10:
+            nc, cc1, cc2 = name(nums[0]), name(cats[0]), name(cats[1])
+            add(f"Distribution of {nc} by {cc1} grouped by {cc2}?",
+                f"box plot of {nc} by {cc1} grouped by {cc2}",
+                "Detailed distribution analysis across subgroups.")
+
+        # Rule 10: Stacked bar chart (2 categorical)
+        if len(cats) >= 2 and nunique(cats[0]) < 20 and nunique(cats[1]) < 10:
+            cc1, cc2 = name(cats[0]), name(cats[1])
+            add(f"Count of {cc1} stacked by {cc2}?",
+                f"stacked bar chart of {cc1} stack by {cc2}",
+                f"Compare proportions of {cc2} within {cc1}.")
+
+        goals = [Goal(question=q, visualization=v, rationale=r, index=i) for i, (q, v, r) in enumerate(specs)]
         return goals[:n]

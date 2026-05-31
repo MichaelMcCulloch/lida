@@ -5,11 +5,10 @@ import io
 import re
 import traceback
 import logging
-from typing import Any, List
+from typing import Any, Callable, Dict, List
 
 import matplotlib.pyplot as plt
 import pandas as pd
-import plotly.io as pio
 
 from lida.domain.models import ChartExecutorResponse, Summary
 from lida.domain.ports import IChartExecutor
@@ -17,30 +16,25 @@ from lida.domain.ports import IChartExecutor
 logger = logging.getLogger("lida")
 
 
-def preprocess_code(code: str) -> str:
+def _preprocess_code(code: str) -> str:
     """Preprocess code to remove any preamble and explanation text"""
-
     code = code.replace("<imports>", "")
     code = code.replace("<stub>", "")
     code = code.replace("<transforms>", "")
 
-    # remove all text after chart = plot(data)
     if "chart = plot(data)" in code:
-        index = code.find("chart = plot(data)")
-        if index != -1:
-            code = code[: index + len("chart = plot(data)")]
+        idx = code.find("chart = plot(data)")
+        if idx != -1:
+            code = code[: idx + len("chart = plot(data)")]
 
-    if "```" in code:
-        pattern = r"```(?:\w+)?([\s\S]+?)```"
-        matches = re.findall(pattern, code)
-        if matches:
-            code = matches[0]
+    md_match = re.findall(r"```(?:\w+)?([\s\S]+?)```", code)
+    if md_match:
+        code = md_match[0]
 
     if "import" in code:
-        # return only text after the first import statement
-        index = code.find("import")
-        if index != -1:
-            code = code[index:]
+        idx = code.find("import")
+        if idx != -1:
+            code = code[idx:]
 
     code = code.replace("```", "")
     if "chart = plot(data)" not in code:
@@ -48,33 +42,80 @@ def preprocess_code(code: str) -> str:
     return code.strip()
 
 
-def get_globals_dict(code_string, data):
-    # Parse the code string into an AST
+def _get_globals_dict(code_string, data):
     tree = ast.parse(code_string)
-    # Extract the names of the imported modules and their aliases
     imported_modules = []
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                module = importlib.import_module(alias.name)
-                imported_modules.append((alias.name, alias.asname, module))
+                mod = importlib.import_module(alias.name)
+                imported_modules.append((alias.name, alias.asname, mod))
         elif isinstance(node, ast.ImportFrom):
-            module = importlib.import_module(node.module)
+            mod = importlib.import_module(node.module)
             for alias in node.names:
-                obj = getattr(module, alias.name)
+                obj = getattr(mod, alias.name)
                 imported_modules.append((f"{node.module}.{alias.name}", alias.asname, obj))
 
-    # Import the required modules into a dictionary
     globals_dict = {}
     for module_name, alias, obj in imported_modules:
-        if alias:
-            globals_dict[alias] = obj
-        else:
-            globals_dict[module_name.split(".")[-1]] = obj
+        globals_dict[alias or module_name.split(".")[-1]] = obj
 
-    ex_dicts = {"pd": pd, "data": data, "plt": plt}
-    globals_dict.update(ex_dicts)
+    globals_dict.update({"pd": pd, "data": data, "plt": plt})
     return globals_dict
+
+
+def _exec_code(code: str, data: Any) -> Any:
+    """Run user-provided code and return the ``chart`` variable from its namespace."""
+    ex_locals = _get_globals_dict(code, data)
+    exec(code, ex_locals)
+    return ex_locals["chart"]
+
+
+def _png_raster(buf: io.BytesIO) -> str:
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+# Each renderer receives the chart object extracted by _exec_code and returns
+# a ChartExecutorResponse. They don't repeat the exec step.
+def _render_altair(chart, code: str, summary: Summary) -> ChartExecutorResponse:
+    vega_spec = chart.to_dict()
+    vega_spec.pop("data", None)
+    vega_spec.pop("datasets", None)
+    vega_spec["data"] = {"url": f"/files/data/{summary.file_name}"}
+    return ChartExecutorResponse(spec=vega_spec, status=True, raster=None, code=code, library="altair")
+
+
+def _render_matplotlib(chart, code: str, summary: Summary) -> ChartExecutorResponse:
+    buf = io.BytesIO()
+    plt.box(False)
+    plt.grid(color="lightgray", linestyle="dashed", zorder=-10)
+    plt.savefig(buf, format="png", dpi=100, pad_inches=0.2)
+    buf.seek(0)
+    raster = _png_raster(buf)
+    plt.close()
+    return ChartExecutorResponse(spec=None, status=True, raster=raster, code=code, library="matplotlib")
+
+
+def _render_ggplot(chart, code: str, summary: Summary) -> ChartExecutorResponse:
+    buf = io.BytesIO()
+    chart.save(buf, format="png")
+    return ChartExecutorResponse(spec=None, status=True, raster=_png_raster(buf), code=code, library="ggplot")
+
+
+def _render_plotly(chart, code: str, summary: Summary) -> ChartExecutorResponse:
+    import plotly.io as pio
+    chart_bytes = pio.to_image(chart, "png")
+    raster = base64.b64encode(chart_bytes).decode("utf-8")
+    return ChartExecutorResponse(spec=None, status=True, raster=raster, code=code, library="plotly")
+
+
+_RENDERERS: Dict[str, Callable[[Any, str, Summary], ChartExecutorResponse]] = {
+    "altair": _render_altair,
+    "matplotlib": _render_matplotlib,
+    "seaborn": _render_matplotlib,
+    "ggplot": _render_ggplot,
+    "plotly": _render_plotly,
+}
 
 
 class ChartExecutorAdapter(IChartExecutor):
@@ -89,186 +130,30 @@ class ChartExecutorAdapter(IChartExecutor):
     ) -> List[ChartExecutorResponse]:
         """Validate and convert code"""
 
-        # Ensure summary is a Summary object
-        # In the original code it handled dicts, but domain port enforces Summary.
-        # However, for safety against legacy calls, we might want to check,
-        # but in strict DDD, we trust the type hint.
+        render = _RENDERERS.get(library)
+        if render is None:
+            supported = ", ".join(sorted(_RENDERERS.keys()))
+            raise ValueError(
+                f"Unsupported library. Supported libraries are {supported}. You provided {library}"
+            )
 
+        code_specs = [_preprocess_code(c) for c in code_specs]
         charts = []
-        code_spec_copy = code_specs.copy()
-
-        code_specs = [preprocess_code(code) for code in code_specs]
-
-        if library == "altair":
-            for code in code_specs:
-                try:
-                    ex_locals = get_globals_dict(code, data)
-                    exec(code, ex_locals)
-                    chart = ex_locals["chart"]
-                    vega_spec = chart.to_dict()
-                    # Domain logic or infrastructure logic?
-                    # Modifying the spec to point to the file URL is somewhat infrastructure/web specific.
-                    if "data" in vega_spec:
-                        del vega_spec["data"]
-                    if "datasets" in vega_spec:
-                        del vega_spec["datasets"]
-
-                    vega_spec["data"] = {"url": f"/files/data/{summary.file_name}"}
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=vega_spec,
-                            status=True,
-                            raster=None,
-                            code=code,
-                            library=library,
-                        )
+        for code in code_specs:
+            try:
+                chart = _exec_code(code, data)
+                charts.append(render(chart, code, summary))
+            except Exception as exc:
+                logger.error(f"Error executing {library} code: {exc}")
+                logger.debug(traceback.format_exc())
+                charts.append(
+                    ChartExecutorResponse(
+                        spec=None,
+                        status=False,
+                        raster=None,
+                        code=code,
+                        library=library,
+                        error={"message": str(exc), "traceback": traceback.format_exc()},
                     )
-                except Exception as exception_error:
-                    logger.error(f"Error executing altair code: {exception_error}")
-                    logger.debug(traceback.format_exc())
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=False,
-                            raster=None,
-                            code=code,
-                            library=library,
-                            error={
-                                "message": str(exception_error),
-                                "traceback": traceback.format_exc(),
-                            },
-                        )
-                    )
-            return charts
-
-        elif library in ["matplotlib", "seaborn"]:
-            for code in code_specs:
-                try:
-                    ex_locals = get_globals_dict(code, data)
-                    exec(code, ex_locals)
-                    # chart = ex_locals["chart"] # Matplotlib might not use 'chart' variable in the same way, but the prompt instructions usually enforce it?
-                    # Original code assumes 'chart' variable exists or at least execution works.
-                    # Wait, original code: chart = ex_locals["chart"]
-
-                    if plt:
-                        buf = io.BytesIO()
-                        plt.box(False)
-                        plt.grid(color="lightgray", linestyle="dashed", zorder=-10)
-                        plt.savefig(buf, format="png", dpi=100, pad_inches=0.2)
-                        buf.seek(0)
-                        plot_data = base64.b64encode(buf.read()).decode("ascii")
-                        plt.close()
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=True,
-                            raster=plot_data,
-                            code=code,
-                            library=library,
-                        )
-                    )
-                except Exception as exception_error:
-                    logger.error(f"Error executing {library} code: {exception_error}")
-                    logger.debug(f"Code: {code_spec_copy[0]}")
-                    logger.debug(traceback.format_exc())
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=False,
-                            raster=None,
-                            code=code,
-                            library=library,
-                            error={
-                                "message": str(exception_error),
-                                "traceback": traceback.format_exc(),
-                            },
-                        )
-                    )
-            return charts
-
-        elif library == "ggplot":
-            for code in code_specs:
-                try:
-                    ex_locals = get_globals_dict(code, data)
-                    if hasattr(ex_locals.get("plt"), "subplots"):
-                        try:
-                            # res = ex_locals.get('plt').subplots()
-                            pass
-                        except Exception:
-                            pass
-
-                    exec(code, ex_locals)
-                    chart = ex_locals["chart"]
-                    if plt:
-                        buf = io.BytesIO()
-                        chart.save(buf, format="png")
-                        plot_data = base64.b64encode(buf.getvalue()).decode("utf-8")
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=True,
-                            raster=plot_data,
-                            code=code,
-                            library=library,
-                        )
-                    )
-                except Exception as exception_error:
-                    logger.error(f"Error executing ggplot code: {exception_error}")
-                    logger.debug(f"Code: {code}")
-                    logger.debug(traceback.format_exc())
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=False,
-                            raster=None,
-                            code=code,
-                            library=library,
-                            error={
-                                "message": str(exception_error),
-                                "traceback": traceback.format_exc(),
-                            },
-                        )
-                    )
-            return charts
-
-        elif library == "plotly":
-            for code in code_specs:
-                try:
-                    ex_locals = get_globals_dict(code, data)
-                    exec(code, ex_locals)
-                    chart = ex_locals["chart"]
-
-                    if pio:
-                        chart_bytes = pio.to_image(chart, "png")
-                        plot_data = base64.b64encode(chart_bytes).decode("utf-8")
-
-                        charts.append(
-                            ChartExecutorResponse(
-                                spec=None,
-                                status=True,
-                                raster=plot_data,
-                                code=code,
-                                library=library,
-                            )
-                        )
-                except Exception as exception_error:
-                    logger.error(f"Error executing plotly code: {exception_error}")
-                    logger.debug(f"Code: {code}")
-                    logger.debug(traceback.format_exc())
-                    charts.append(
-                        ChartExecutorResponse(
-                            spec=None,
-                            status=False,
-                            raster=None,
-                            code=code,
-                            library=library,
-                            error={
-                                "message": str(exception_error),
-                                "traceback": traceback.format_exc(),
-                            },
-                        )
-                    )
-            return charts
-
-        else:
-            raise ValueError(f"Unsupported library. Supported libraries are altair, matplotlib, seaborn, ggplot, plotly. You provided {library}")
+                )
+        return charts

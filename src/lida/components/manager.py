@@ -1,80 +1,43 @@
 import logging
-from typing import Any, List, Optional, Union
-import pandas as pd
-from lida.llm_types import TextGenerator, TextGenerationConfig
+from typing import Any, List, Optional, Sequence, Union
 
-from lida.domain.models import Goal, Summary, Persona
-from lida.application.services import LidaApplication
+import pandas as pd
+
+from lida.llm_types import TextGenerator, TextGenerationConfig
+from lida.domain.models import Goal, Summary, Persona, ChartExecutorResponse
 from lida.components.litellm_generator import LiteLLMTextGenerator
-from lida.infrastructure.adapters.summarizer import SummarizerAdapter
-from lida.infrastructure.adapters.goal import GoalGeneratorAdapter
-from lida.infrastructure.adapters.executor import ChartExecutorAdapter
-from lida.infrastructure.adapters.viz import VizGeneratorAdapter
-from lida.infrastructure.adapters.persona import PersonaGeneratorAdapter
 from lida.components.heuristic_goal import HeuristicGoalExplorer
 from lida.components.heuristic_viz import HeuristicVizGenerator
+from lida.infrastructure.adapters.summarizer import SummarizerAdapter
+from lida.infrastructure.adapters.goal import GoalGeneratorAdapter
+from lida.infrastructure.adapters.viz import VizGeneratorAdapter
+from lida.infrastructure.adapters.executor import ChartExecutorAdapter
+from lida.infrastructure.adapters.persona import PersonaGeneratorAdapter
 
 logger = logging.getLogger("lida")
 
 
-class Manager(object):
-    def __init__(self, text_gen: TextGenerator = None) -> None:
-        """
-        Initialize the Manager object.
+class Manager:
+    """Composition root and orchestrator for the LIDA pipeline.
 
-        Args:
-            text_gen (TextGenerator, optional): Text generator object. Defaults to None.
-        """
+    Wires the concrete adapters (each implementing a domain port) and drives the
+    ``summarize -> goals -> visualize`` flow, selecting between the LLM-backed
+    and heuristic strategies per call. The adapters are exposed as attributes
+    (``summarizer``, ``goal``, ``vizgen``, ``executor``) so callers can reach an
+    individual pipeline stage directly.
+    """
 
+    def __init__(self, text_gen: Optional[TextGenerator] = None) -> None:
         self.text_gen = text_gen or LiteLLMTextGenerator()
 
-        # Instantiate adapters with dependencies
-        self.summarizer_adapter = SummarizerAdapter(text_gen=self.text_gen)
-        self.goal_generator_adapter = GoalGeneratorAdapter(text_gen=self.text_gen)
-        self.viz_generator_adapter = VizGeneratorAdapter(text_gen=self.text_gen)
-        self.chart_executor_adapter = ChartExecutorAdapter()
-        self.persona_generator_adapter = PersonaGeneratorAdapter(text_gen=self.text_gen)
+        self.summarizer = SummarizerAdapter(text_gen=self.text_gen)
+        self.goal = GoalGeneratorAdapter(text_gen=self.text_gen)
+        self.vizgen = VizGeneratorAdapter(text_gen=self.text_gen)
+        self.executor = ChartExecutorAdapter()
+        self.persona_generator = PersonaGeneratorAdapter(text_gen=self.text_gen)
+
         self.heuristic_goal_explorer = HeuristicGoalExplorer()
         self.heuristic_viz_generator = HeuristicVizGenerator()
-
-        # Initialize LidaApplication with adapters
-        self.lida_app = LidaApplication(
-            summarizer=self.summarizer_adapter,
-            goal_generator=self.goal_generator_adapter,
-            persona_generator=self.persona_generator_adapter,
-            viz_generator=self.viz_generator_adapter,
-            chart_executor=self.chart_executor_adapter,
-        )
-
-    # Forwarding properties for backward compatibility (where possible)
-    # Note: These expose adapters directly, which is okay for a Facade
-    @property
-    def summarizer(self):
-        return self.summarizer_adapter
-
-    @property
-    def goal(self):
-        return self.goal_generator_adapter
-
-    @property
-    def vizgen(self):
-        return self.viz_generator_adapter
-
-    @property
-    def executor(self):
-        return self.chart_executor_adapter
-
-    def check_textgen(self, config: TextGenerationConfig):
-        """
-        Check if self.text_gen is the same as the config passed in. If not, update self.text_gen.
-        """
-        # In this new architecture, text_gen is injected into adapters.
-        # Changing it at runtime is tricky if adapters are immutable-ish.
-        # But we can update the adapters' text_gen if needed.
-        # For now, let's assume the one passed in __init__ is primary.
-        # If config has a diff provider, we might need to re-instantiate or update.
-        # Implementing a simple update mechanism:
-        pass
 
     def summarize(
         self,
@@ -85,86 +48,63 @@ class Manager(object):
         textgen_config: TextGenerationConfig = TextGenerationConfig(n=1, temperature=0),
         relationships: Optional[List[Any]] = None,
     ) -> Summary:
-        """
-        Summarize data given a DataFrame or file path.
+        """Summarize data given a DataFrame or file path.
 
         ``relationships`` (optional) carries foreign-key context, surfaced when
         the dataset originates from a SQLite DB. Each item:
         ``{"direction": "out"|"in", "local_column": str,
         "other_dataset": str, "other_column": str}``.
         """
-        return self.lida_app.summarize(
-            data=data,
-            summary_method=summary_method,
-            textgen_config=textgen_config,
-            relationships=relationships,
-        )
+        return self.summarizer.summarize(data, summary_method, textgen_config, relationships=relationships)
 
     def goals(
         self,
         summary: Summary,
         textgen_config: TextGenerationConfig = TextGenerationConfig(),
         n: int = 5,
-        persona: Persona = None,
+        persona: Optional[Persona] = None,
         method: str = "default",
     ) -> List[Goal]:
-        """
-        Generate goals based on a summary.
-        """
+        """Generate goals from a summary (``method="heuristic"`` skips the LLM)."""
         if method == "heuristic":
             return self.heuristic_goal_explorer.generate(summary, n=n, persona=persona)
-
-        return self.lida_app.generate_goals(summary=summary, textgen_config=textgen_config, n=n, persona=persona)
+        return self.goal.generate(summary, textgen_config, n, persona)
 
     def personas(
         self,
-        summary,
+        summary: Summary,
         textgen_config: TextGenerationConfig = TextGenerationConfig(),
-        n=5,
-    ):
-        return self.lida_app.generate_personas(summary=summary, textgen_config=textgen_config, n=n)
+        n: int = 5,
+    ) -> List[Persona]:
+        return self.persona_generator.generate(summary, textgen_config, n)
 
     def visualize(
         self,
-        summary,
-        goal,
+        summary: Summary,
+        goal: Goal,
         textgen_config: TextGenerationConfig = TextGenerationConfig(),
-        library="altair",
+        library: str = "altair",
         return_error: bool = False,
-        data: Union[pd.DataFrame, str] = None,
+        data: Optional[Union[pd.DataFrame, str]] = None,
         method: str = "default",
-    ):
-        if method == "heuristic":
-            # Direct generation without LLM
-            return self.heuristic_viz_generator.generate(summary, goal, library=library)
+    ) -> Sequence[Union[str, ChartExecutorResponse]]:
+        """Generate visualization code for a goal and execute it into charts.
 
-        return self.lida_app.visualize(
-            summary=summary,
-            goal=goal,
-            textgen_config=textgen_config,
-            library=library,
-            return_error=return_error,
-            data=data,
-        )
+        The default (LLM) path returns executed ``ChartExecutorResponse`` charts.
+        ``method="heuristic"`` skips both the LLM and execution, returning the
+        raw visualization code strings (callers then run :meth:`execute`).
+        """
+        if method == "heuristic":
+            return self.heuristic_viz_generator.generate(summary, goal, library=library)
+        code_specs = self.vizgen.generate(summary, goal, textgen_config, library)
+        return self.executor.execute(code_specs, data, summary, library)
 
     def execute(
         self,
-        code_specs,
-        data,
+        code_specs: List[str],
+        data: Any,
         summary: Summary,
         library: str = "altair",
         return_error: bool = False,
-    ):
-        return self.lida_app.execute_chart(
-            code_specs=code_specs,
-            data=data,
-            summary=summary,
-            library=library,
-        )
-
-    # Legacy methods that are not yet migrated or supported in the core LidaApplication
-    # We can either stub them or implement them if we migrated the adapters.
-    # For this refactor, we focused on the core flow.
-    # I will comment them out or raise NotImplementedError for cleanliness, or leave them if I didn't migrate them.
-    # Since I didn't migrate VizEditor, VizRepairer, etc., I cannot fully support them yet.
-    # But to prevent crashing on import, I should probably not include them if they rely on non-existent adapters.
+    ) -> List[ChartExecutorResponse]:
+        return self.executor.execute(code_specs, data, summary, library)

@@ -1,4 +1,3 @@
-import json
 import logging
 import warnings
 from typing import Dict, List, Optional, Union
@@ -7,7 +6,7 @@ from lida.llm_types import TextGenerator, TextGenerationConfig
 
 from lida.domain.models import Summary
 from lida.domain.ports import ISummarizer
-from lida.utils import adapt_messages_for_provider, clean_code_snippet, read_dataframe
+from lida.utils import parse_llm_json, read_dataframe
 
 
 logger = logging.getLogger("lida")
@@ -67,104 +66,73 @@ class SummarizerAdapter(ISummarizer):
     def __init__(self, text_gen: TextGenerator):
         self.text_gen = text_gen
 
-    def check_type(self, dtype: str, value):
-        """Cast value to right type to ensure it is JSON serializable"""
-        if "float" in str(dtype):
-            return float(value)
-        elif "int" in str(dtype):
-            return int(value)
-        else:
-            return value
+    def _detect_dtype(self, col: pd.Series) -> str:
+        """Return a canonical dtype label for a DataFrame column."""
+        dtype = col.dtype
+        if dtype in (int, float, complex):
+            return "number"
+        if pd.api.types.is_bool_dtype(col):
+            return "boolean"
+        if pd.api.types.is_categorical_dtype(col):
+            return "category"
+        if pd.api.types.is_datetime64_any_dtype(col):
+            return "date"
+        if pd.api.types.is_object_dtype(col):
+            # SQLite BLOBs arrive as bytes; detect before attempting date parse.
+            if isinstance(col.dropna().iloc[0] if len(col.dropna()) else None, (bytes, bytearray, memoryview)):
+                return "binary"
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    pd.to_datetime(col, errors="raise")
+                    return "date"
+            except (ValueError, TypeError):
+                try:
+                    return "category" if col.nunique() / max(1, len(col)) < 0.5 else "string"
+                except (TypeError, ValueError):
+                    return "string"
+        return str(dtype)
 
     def get_column_properties(self, df: pd.DataFrame, n_samples: int = 3) -> List[Dict]:
         """Get properties of each column in a pandas DataFrame"""
         properties_list = []
         for column in df.columns:
-            dtype = df[column].dtype
-            properties: Dict = {}
-            if dtype in [int, float, complex]:
-                properties["dtype"] = "number"
-                properties["std"] = self.check_type(dtype, df[column].std())
-                properties["min"] = self.check_type(dtype, df[column].min())
-                properties["max"] = self.check_type(dtype, df[column].max())
+            col = df[column]
+            dtype_label = self._detect_dtype(col)
+            properties: Dict = {"dtype": dtype_label}
 
-            elif pd.api.types.is_bool_dtype(df[column]):
-                properties["dtype"] = "boolean"
-            elif pd.api.types.is_object_dtype(df[column]):
-                # SQLite BLOBs and similar arrive as bytes/bytearray/memoryview.
-                # We must NOT feed raw bytes into an LLM prompt — they get
-                # rendered as escape sequences and either echoed back or
-                # hallucinated against (observed: little-endian float32 garbage
-                # in DeepSeek output for embedding tables).
-                first_non_null = next(
-                    (v for v in df[column].dropna().head(5)),
-                    None,
-                )
-                if isinstance(first_non_null, (bytes, bytearray, memoryview)):
-                    properties["dtype"] = "binary"
-                else:
-                    try:
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore")
-                            pd.to_datetime(df[column], errors="raise")
-                            properties["dtype"] = "date"
-                    except (ValueError, TypeError):
-                        try:
-                            ratio = df[column].nunique() / max(1, len(df[column]))
-                        except (TypeError, ValueError):
-                            ratio = 1.0
-                        if ratio < 0.5:
-                            properties["dtype"] = "category"
-                        else:
-                            properties["dtype"] = "string"
-            elif pd.api.types.is_categorical_dtype(df[column]):
-                properties["dtype"] = "category"
-            elif pd.api.types.is_datetime64_any_dtype(df[column]):
-                properties["dtype"] = "date"
-            else:
-                properties["dtype"] = str(dtype)
-
-            if properties["dtype"] == "date":
+            if dtype_label == "number":
+                properties.update(std=float(col.std()), min=float(col.min()), max=float(col.max()))
+            elif dtype_label == "date":
                 try:
-                    properties["min"] = df[column].min()
-                    properties["max"] = df[column].max()
+                    properties.update(min=col.min(), max=col.max())
                 except TypeError:
-                    cast_date_col = pd.to_datetime(df[column], errors="coerce")
-                    properties["min"] = cast_date_col.min()
-                    properties["max"] = cast_date_col.max()
-
-            if properties["dtype"] == "binary":
-                sizes = df[column].dropna().apply(_blob_len)
+                    cast = pd.to_datetime(col, errors="coerce")
+                    properties.update(min=cast.min(), max=cast.max())
+            elif dtype_label == "binary":
+                sizes = col.dropna().apply(_blob_len)
                 if len(sizes) > 0:
-                    properties["min_size_bytes"] = int(sizes.min())
-                    properties["max_size_bytes"] = int(sizes.max())
-                    properties["mean_size_bytes"] = float(round(sizes.mean(), 2))
-                # Stand-in samples that describe shape without leaking content.
+                    properties.update(
+                        min_size_bytes=int(sizes.min()),
+                        max_size_bytes=int(sizes.max()),
+                        mean_size_bytes=float(round(sizes.mean(), 2)),
+                    )
                 properties["samples"] = [f"<binary blob: {int(s)} bytes>" for s in sizes.head(min(n_samples, 3)).tolist()]
-                # nunique() on bytes is hashable but pointless for blobs; skip.
-                properties["num_unique_values"] = int(len(sizes))
-                properties["semantic_type"] = ""
-                properties["description"] = ""
+                properties.update(num_unique_values=int(len(sizes)), semantic_type="", description="")
                 properties_list.append({"column": column, "properties": properties})
                 continue
 
             try:
-                nunique = df[column].nunique()
+                nunique = col.nunique()
             except (TypeError, ValueError):
                 nunique = 0
             if "samples" not in properties:
-                non_null_values = df[column][df[column].notnull()].unique()
-                n_samples_col = min(n_samples, len(non_null_values))
-                if n_samples_col > 0:
-                    samples = pd.Series(non_null_values).sample(n_samples_col, random_state=42).tolist()
-                else:
-                    samples = []
+                non_null = col[col.notnull()].unique()
+                n_samp = min(n_samples, len(non_null))
+                samples = pd.Series(non_null).sample(n_samp, random_state=42).tolist() if n_samp > 0 else []
                 properties["samples"] = _scrub_samples(samples)
-            properties["num_unique_values"] = nunique
-            properties["semantic_type"] = ""
-            properties["description"] = ""
+            properties.update(num_unique_values=nunique, semantic_type="", description="")
             properties_list.append({"column": column, "properties": properties})
-
         return properties_list
 
     def enrich(
@@ -175,9 +143,6 @@ class SummarizerAdapter(ISummarizer):
         """Enrich the data summary with descriptions"""
         logger.info("Enriching the data summary with descriptions")
 
-        # Final defense: scrub any bytes-like values from the summary tree
-        # before f-stringing into the prompt. The column-level pass catches
-        # the common case (BLOB columns); this catches stragglers.
         prompt_summary = _scrub_summary(base_summary)
 
         messages = [
@@ -191,19 +156,21 @@ class SummarizerAdapter(ISummarizer):
             },
         ]
 
-        messages = adapt_messages_for_provider(messages, self.text_gen.provider)
         response = self.text_gen.generate(messages=messages, config=textgen_config)
-        enriched_summary = base_summary
+
         try:
-            json_string = clean_code_snippet(response.text[0]["content"])
-            enriched_summary = json.loads(json_string)
-        except json.decoder.JSONDecodeError:
+            parsed = parse_llm_json(response.text[0]["content"], "enriched data summary")
+            return parsed[0]  # enrich expects a single dict
+        except (ValueError, IndexError) as e:
             error_content = response.text[0]["content"]
-            error_msg = f"The model did not return a valid JSON object while attempting to generate an enriched data summary. Consider using a default summary or  a larger model with higher max token length. | {error_content}"
+            error_msg = (
+                f"The model did not return a valid JSON object while attempting "
+                f"to generate an enriched data summary. Consider using a default "
+                f"summary or a larger model with higher max token length. | {error_content}"
+            )
             logger.error(error_msg)
-            logger.debug(f"LLM Usage: {response.usage}")
-            raise ValueError(error_msg)
-        return enriched_summary
+            logger.debug("LLM Usage: %s", response.usage)
+            raise ValueError(error_msg) from e
 
     def summarize(
         self,
