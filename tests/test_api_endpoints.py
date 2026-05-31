@@ -17,7 +17,7 @@ API = "/api/v1"
 
 @pytest.fixture
 def mock_lida():
-    with patch("lida.web.app.lida") as mock:
+    with patch("lida.web.runtime.lida") as mock:
         # Visualization
         mock.visualize.return_value = [{"raster": "base64encoded", "spec": {}, "status": True}]
 
@@ -43,7 +43,7 @@ def mock_lida():
 
 @pytest.fixture
 def mock_textgen():
-    with patch("lida.web.app.textgen") as mock:
+    with patch("lida.web.runtime.textgen") as mock:
         mock_response = MagicMock()
         mock_response.text = ["Generated text"]
         mock.generate.return_value = mock_response
