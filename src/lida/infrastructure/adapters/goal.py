@@ -5,7 +5,7 @@ from lida.llm_types import TextGenerator, TextGenerationConfig
 
 from lida.domain.models import Goal, Persona, Summary
 from lida.domain.ports import IGoalGenerator
-from lida.utils import parse_llm_json
+from lida.utils import llm_generate_objects
 
 logger = logging.getLogger("lida")
 
@@ -59,7 +59,4 @@ class GoalGeneratorAdapter(IGoalGenerator):
             {"role": "assistant", "content": f"{user_prompt}\n\n {FORMAT_INSTRUCTIONS} \n\n. The generated {n} goals are: \n "},
         ]
 
-        result = self.text_gen.generate(messages=messages, config=textgen_config)
-
-        result_json = parse_llm_json(result.text[0]["content"], "goals")
-        return [Goal(**x) for x in result_json]
+        return llm_generate_objects(self.text_gen, messages, textgen_config, Goal, "goals")

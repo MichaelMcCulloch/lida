@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Type, TypeVar
 import pandas as pd
 import re
 
+from lida.llm_types import TextGenerator, TextGenerationConfig
+
 logger = logging.getLogger("lida")
 
 T = TypeVar("T")
@@ -193,28 +195,14 @@ def read_sqlite_tables(file_location: str) -> Dict[str, pd.DataFrame]:
 
 
 
-def clean_code_snippet(code_string):
-    # Extract code snippet using regex
-    cleaned_snippet = re.search(r"```(?:\w+)?\s*([\s\S]*?)\s*```", code_string)
-
-    if cleaned_snippet:
-        cleaned_snippet = cleaned_snippet.group(1)
-    else:
-        cleaned_snippet = code_string
-
-    # remove non-printable characters
-    # cleaned_snippet = re.sub(r'[ - ]+', ' ', cleaned_snippet)
-
-    return cleaned_snippet
-
-
 def parse_llm_json(text: str, context: str = "data") -> List[Dict[str, Any]]:
     """Parse JSON from an LLM text response, normalising single objects to lists.
 
-    Returns a list of dicts. Raises ``ValueError`` with a user-facing message
-    when the response is not valid JSON.
+    Strips markdown code fences if present. Raises ``ValueError`` with a
+    user-facing message when the response is not valid JSON.
     """
-    json_str = clean_code_snippet(text)
+    m = re.search(r"```(?:\w+)?\s*([\s\S]*?)\s*```", text)
+    json_str = m.group(1) if m else text
     try:
         result = json.loads(json_str)
     except json.JSONDecodeError:
@@ -224,3 +212,16 @@ def parse_llm_json(text: str, context: str = "data") -> List[Dict[str, Any]]:
             "Consider using a larger model with a higher max token length."
         ) from None
     return [result] if isinstance(result, dict) else result
+
+
+def llm_generate_objects(
+    text_gen: TextGenerator,
+    messages: List[Dict[str, str]],
+    config: TextGenerationConfig,
+    model_cls: Type[T],
+    context: str = "items",
+) -> List[T]:
+    """Call the LLM, parse the JSON response, and return a list of domain objects."""
+    response = text_gen.generate(messages=messages, config=config)
+    parsed = parse_llm_json(response.text[0]["content"], context)
+    return [model_cls(**item) for item in parsed]

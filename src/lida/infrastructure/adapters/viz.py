@@ -11,130 +11,65 @@ You are a helpful assistant highly skilled in writing PERFECT code for visualiza
 """
 
 
-# Shared instructions factored into composable pieces. Each library contributes
-# only its specific framing; the common rules are assembled by _build_prompt().
-_SHARED_SINGLE_VALUE = (
+# Shared rules assembled once rather than duplicated per library.
+_SHARED = (
     "If the solution requires a single value (e.g. max, min, median, first, "
     "last etc), ALWAYS add a line (axvline or axhline) to the chart, ALWAYS "
     "with a legend containing the single value (formatted with 0.2F). "
-)
-_SHARED_DATE_HANDLING = (
     "If using a <field> where semantic_type=date, YOU MUST APPLY the following "
     "transform before using that column i) convert date fields to date types "
     "using data[''] = pd.to_datetime(data[<field>], errors='coerce'), ALWAYS "
     "use errors='coerce' ii) drop the rows with NaT values "
     "data = data[pd.notna(data[<field>])] iii) convert field to right time "
     "format for plotting. "
+    "ALWAYS make sure the x-axis labels are legible (e.g., rotate when needed). "
+    "Think step by step."
 )
-_SHARED_X_AXIS = "ALWAYS make sure the x-axis labels are legible (e.g., rotate when needed). "
-_SHARED_THINK = "Think step by step."
 
-# Library-specific overrides layered on top of the shared rules.
-_LIBRARY_SPECIFICS = {
-    "matplotlib": (
-        "{shared}"
-        "DO NOT include plt.show(). "
-        "The plot method must return a matplotlib object (plt). "
-        "Use geopandas for charts that require a map."
-    ),
-    "seaborn": (
-        "{shared}"
-        "DO NOT include plt.show(). "
-        "The plot method must return a matplotlib object (plt). "
-        "Use geopandas for charts that require a map."
-    ),
+# Matplotlib and seaborn share identical backend instructions.
+_PYPLOT_INSTR = (
+    _SHARED + "DO NOT include plt.show(). "
+    "The plot method must return a matplotlib object (plt). "
+    "Use geopandas for charts that require a map."
+)
+
+_LIB_INSTRUCTIONS = {
+    "matplotlib": _PYPLOT_INSTR,
+    "seaborn": _PYPLOT_INSTR,
     "altair": (
-        "{shared}"
-        "Always add a type that is BASED on semantic_type to each field "
+        _SHARED + "Always add a type that is BASED on semantic_type to each field "
         "such as :Q, :O, :N, :T, :G. Use :T if semantic_type is year or date. "
         "The plot method must return an altair object (chart)."
     ),
     "ggplot": (
-        "{shared}"
-        "Solve the task carefully by completing ONLY the <imports> AND <stub> section. "
-        "The plot method must return a ggplot object (chart)."
+        _SHARED + "Solve the task carefully by completing ONLY the <imports> AND "
+        "<stub> section. The plot method must return a ggplot object (chart)."
     ),
     "plotly": (
-        "{shared}"
-        "If calculating metrics such as mean, median, mode, etc. ALWAYS use "
-        "the option 'numeric_only=True' when applicable and available, "
-        "AVOID visualizations that require nbformat library. "
-        "DO NOT include fig.show(). "
-        "The plot method must return an plotly figure object (fig)."
+        _SHARED + "If calculating metrics such as mean, median, mode, etc. ALWAYS "
+        "use the option 'numeric_only=True' when applicable, AVOID visualizations "
+        "that require nbformat library. DO NOT include fig.show(). "
+        "The plot method must return a plotly figure object (fig)."
     ),
 }
 
-_SHARED = f"{_SHARED_SINGLE_VALUE}{_SHARED_DATE_HANDLING}{_SHARED_X_AXIS}{_SHARED_THINK}"
-
-# Templates — per-library code skeletons.
-_LIBRARY_TEMPLATES = {
-    "matplotlib": """
-import matplotlib.pyplot as plt
-import pandas as pd
-<imports>
-# plan -
-def plot(data: pd.DataFrame):
-    <stub> # only modify this section
-    plt.title('{question}', wrap=True)
-    return plt;
-
-chart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line.""",
-    "seaborn": """
-import seaborn as sns
-import pandas as pd
-import matplotlib.pyplot as plt
-<imports>
-# solution plan
-# i.  ..
-def plot(data: pd.DataFrame):
-
-    <stub> # only modify this section
-    plt.title('{question}', wrap=True)
-    return plt;
-
-chart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line.""",
-    "altair": """
-import altair as alt
-<imports>
-def plot(data: pd.DataFrame):
-    <stub> # only modify this section
-    return chart
-chart = plot(data) # data already contains the data to be plotted.  Always include this line. No additional code beyond this line..
-""",
-    "ggplot": """
-import plotnine as p9
-<imports>
-def plot(data: pd.DataFrame):
-    chart = <stub>
-
-    return chart;
-
-chart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line.. """,
-    "plotly": """
-import plotly.express as px
-<imports>
-def plot(data: pd.DataFrame):
-    fig = <stub> # only modify this section
-
-    return chart
-chart = plot(data) # variable data already contains the data to be plotted and should not be loaded again.  Always include this line. No additional code beyond this line..
-""",
+_TEMPLATES = {
+    "matplotlib": """import matplotlib.pyplot as plt\nimport pandas as pd\n<imports>\n# plan -\ndef plot(data: pd.DataFrame):\n    <stub> # only modify this section\n    plt.title('{question}', wrap=True)\n    return plt;\n\nchart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line.""",
+    "seaborn": """import seaborn as sns\nimport pandas as pd\nimport matplotlib.pyplot as plt\n<imports>\n# solution plan\n# i.  ..\ndef plot(data: pd.DataFrame):\n\n    <stub> # only modify this section\n    plt.title('{question}', wrap=True)\n    return plt;\n\nchart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line.""",
+    "altair": """import altair as alt\n<imports>\ndef plot(data: pd.DataFrame):\n    <stub> # only modify this section\n    return chart\nchart = plot(data) # data already contains the data to be plotted.  Always include this line. No additional code beyond this line..""",
+    "ggplot": """import plotnine as p9\n<imports>\ndef plot(data: pd.DataFrame):\n    chart = <stub>\n\n    return chart;\n\nchart = plot(data) # data already contains the data to be plotted. Always include this line. No additional code beyond this line..""",
+    "plotly": """import plotly.express as px\n<imports>\ndef plot(data: pd.DataFrame):\n    fig = <stub> # only modify this section\n\n    return chart\nchart = plot(data) # variable data already contains the data to be plotted and should not be loaded again.  Always include this line. No additional code beyond this line..""",
 }
-
-
-_SUPPORTED_LIBS = frozenset(_LIBRARY_SPECIFICS.keys())
 
 
 def _get_library_config(library: str) -> tuple[dict, str]:
-    """Return (instructions_dict, template) for a given library."""
-    specifics = _LIBRARY_SPECIFICS.get(library)
-    if specifics is None:
+    instructions = _LIB_INSTRUCTIONS.get(library)
+    template = _TEMPLATES.get(library)
+    if instructions is None or template is None:
         raise ValueError(
-            f"Unsupported library: {library}. Choose from: {', '.join(sorted(_SUPPORTED_LIBS))}."
+            f"Unsupported library: {library}. Choose from: {', '.join(sorted(_TEMPLATES.keys()))}."
         )
-    instructions = specifics.format(shared=_SHARED)
-    msg = {"role": "system", "content": instructions}
-    return msg, _LIBRARY_TEMPLATES[library]
+    return {"role": "system", "content": instructions}, template
 
 
 class VizGeneratorAdapter(IVizGenerator):

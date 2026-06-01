@@ -11,55 +11,32 @@ from lida.utils import parse_llm_json, read_dataframe
 
 logger = logging.getLogger("lida")
 
-SYSTEM_PROMPT = """
-You are an experienced data analyst that can annotate datasets. Your instructions are as follows:
-i) ALWAYS generate the name of the dataset and the dataset_description
-ii) ALWAYS generate a field description.
-iii.) ALWAYS generate a semantic_type (a single word) for each field given its values e.g. company, city, number, supplier, location, gender, longitude, latitude, url, ip address, zip code, email, etc
-iv) If the input includes a ``relationships`` block, treat those columns as identifiers linking to another dataset: reflect that in the field's description (e.g. "foreign key referencing <other_dataset>.<other_column>") and choose a semantic_type that conveys it is an identifier (e.g. ``foreign_key``, ``id_reference``). Do NOT invent relationships that aren't listed.
-You must return an updated JSON dictionary without any preamble or explanation.
-"""
+SYSTEM_PROMPT = (
+    "You are an experienced data analyst that can annotate datasets. "
+    "ALWAYS generate: name, dataset_description, a field description, and a "
+    "single-word semantic_type for each field (e.g. company, city, number, "
+    "date, longitude, latitude, foreign_key, id_reference). "
+    "If the input includes a ``relationships`` block, annotate those columns "
+    "as foreign-key identifiers referencing the listed dataset. Never invent "
+    "relationships. Return ONLY the updated JSON dictionary, no preamble."
+)
 
 
 def _blob_len(v) -> int:
-    """Length of a bytes-like value in bytes; 0 if it isn't sized."""
-    if v is None:
-        return 0
-    try:
-        return len(v)
-    except TypeError:
-        return 0
+    """Length of a bytes-like value; 0 for None or non-sized types."""
+    return 0 if v is None else (len(v) if isinstance(v, (bytes, bytearray, memoryview, str)) else 0)
 
 
-def _scrub_value(v):
-    """Convert any non-LLM-safe value to a placeholder string.
-
-    Belt-and-suspenders for stragglers (mixed-type object columns, weird
-    extension dtypes) that slipped past the binary detection in
-    get_column_properties. Anything bytes-like is summarized by size; the
-    raw payload never reaches the prompt.
-    """
-    if isinstance(v, (bytes, bytearray, memoryview)):
-        return f"<binary blob: {_blob_len(v)} bytes>"
-    return v
-
-
-def _scrub_samples(samples: List) -> List:
-    return [_scrub_value(s) for s in samples]
-
-
-def _scrub_summary(obj):
-    """Recursively scrub a summary dict before it is rendered into a prompt.
-
-    Catches any bytes that escaped the column-level pass — e.g. embedded in
-    nested structures or numpy bytes_ scalars."""
+def _scrub_bytes(obj):
+    """Recursively replace bytes-like values with size placeholders so raw
+    binary never reaches the LLM prompt."""
     if isinstance(obj, dict):
-        return {k: _scrub_summary(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_scrub_summary(v) for v in obj]
-    if isinstance(obj, tuple):
-        return tuple(_scrub_summary(v) for v in obj)
-    return _scrub_value(obj)
+        return {k: _scrub_bytes(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_scrub_bytes(v) for v in obj)
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return f"<binary blob: {_blob_len(obj)} bytes>"
+    return obj
 
 
 class SummarizerAdapter(ISummarizer):
@@ -130,7 +107,7 @@ class SummarizerAdapter(ISummarizer):
                 non_null = col[col.notnull()].unique()
                 n_samp = min(n_samples, len(non_null))
                 samples = pd.Series(non_null).sample(n_samp, random_state=42).tolist() if n_samp > 0 else []
-                properties["samples"] = _scrub_samples(samples)
+                properties["samples"] = [_scrub_bytes(s) for s in samples]
             properties.update(num_unique_values=nunique, semantic_type="", description="")
             properties_list.append({"column": column, "properties": properties})
         return properties_list
@@ -143,7 +120,7 @@ class SummarizerAdapter(ISummarizer):
         """Enrich the data summary with descriptions"""
         logger.info("Enriching the data summary with descriptions")
 
-        prompt_summary = _scrub_summary(base_summary)
+        prompt_summary = _scrub_bytes(base_summary)
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -202,29 +179,15 @@ class SummarizerAdapter(ISummarizer):
             # downstream cross-dataset goal generation can see the edges.
             base_summary["relationships"] = relationships
 
-        data_summary = base_summary
-
-        if summary_method == "llm":
-            data_summary = self.enrich(base_summary, textgen_config=textgen_config)
-        elif summary_method == "columns":
-            data_summary = {
-                "name": file_name,
-                "file_name": file_name,
-                "dataset_description": "",
-                "fields": data_properties,
-            }
-            if relationships:
-                data_summary["relationships"] = relationships
-
+        data_summary = self.enrich(base_summary, textgen_config=textgen_config) if summary_method == "llm" else base_summary
         data_summary["field_names"] = data.columns.tolist()
-        data_summary["file_name"] = file_name
+        data_summary.setdefault("file_name", file_name)
 
-        # Map to Domain Model
         return Summary(
-            name=data_summary.get("name", ""),
-            file_name=data_summary.get("file_name", ""),
+            name=data_summary.get("name", file_name),
+            file_name=data_summary.get("file_name", file_name),
             dataset_description=data_summary.get("dataset_description", ""),
-            field_names=data_summary.get("field_names", []),
-            fields=data_summary.get("fields", []),
+            field_names=data_summary.get("field_names", data.columns.tolist()),
+            fields=data_summary.get("fields", data_properties),
             relationships=data_summary.get("relationships"),
         )

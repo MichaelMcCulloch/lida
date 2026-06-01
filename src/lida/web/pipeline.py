@@ -13,6 +13,7 @@ The synchronous ``_run_*`` bodies are handed an ``emit`` callable by
 :mod:`lida.web.sse`; the JSON helpers return plain dicts.
 """
 
+import contextlib
 import gzip
 import logging
 import multiprocessing
@@ -568,10 +569,7 @@ def _build_payload(analyses: list, display_name: str, goals_with_source: Optiona
 # Ingestion: dispatch by file kind
 # ---------------------------------------------------------------------------
 def _decompress_if_gzipped(saved_path: str, original_filename: str) -> tuple[str, str]:
-    """Unwrap a gzip-wrapped upload (detected by magic bytes); ``.tgz`` -> ``.tar``.
-
-    Returns (canonical_path, canonical_filename); the wrapper file is removed.
-    """
+    """Unwrap a gzip-wrapped upload; ``.tgz`` -> ``.tar``. The wrapper file is removed."""
     if not is_gzip_file(saved_path):
         return saved_path, original_filename
 
@@ -582,16 +580,12 @@ def _decompress_if_gzipped(saved_path: str, original_filename: str) -> tuple[str
         inner_name = original_filename[:-3]
     else:
         inner_name = original_filename + ".out"
-    if not inner_name:
-        return saved_path, original_filename
 
     inner_path = os.path.join(rt.data_folder, inner_name)
     with gzip.open(saved_path, "rb") as src, open(inner_path, "wb") as dst:
         shutil.copyfileobj(src, dst)
-    try:
+    with contextlib.suppress(OSError):
         os.unlink(saved_path)
-    except OSError:
-        pass
     return inner_path, inner_name
 
 

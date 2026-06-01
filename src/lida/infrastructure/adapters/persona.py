@@ -5,7 +5,7 @@ from lida.llm_types import TextGenerator, TextGenerationConfig
 
 from lida.domain.models import Persona, Summary
 from lida.domain.ports import IPersonaGenerator
-from lida.utils import parse_llm_json
+from lida.utils import llm_generate_objects
 
 logger = logging.getLogger("lida")
 
@@ -43,7 +43,4 @@ class PersonaGeneratorAdapter(IPersonaGenerator):
             {"role": "assistant", "content": user_prompt},
         ]
 
-        result = self.text_gen.generate(messages=messages, config=textgen_config)
-
-        result_json = parse_llm_json(result.text[0]["content"], "personas")
-        return [Persona(**x) for x in result_json]
+        return llm_generate_objects(self.text_gen, messages, textgen_config, Persona, "personas")
