@@ -15,8 +15,8 @@ sys.modules["pydantic"] = MagicMock()  # Real pydantic might be needed?
 del sys.modules["pydantic"]
 
 # Force matching backend or mock
-sys.modules["matplotlib"] = MagicMock()
-sys.modules["matplotlib.pyplot"] = MagicMock()
+mock_matplotlib = MagicMock()
+sys.modules["matplotlib"] = mock_matplotlib
 sys.modules["seaborn"] = MagicMock()
 sys.modules["altair"] = MagicMock()
 sys.modules["plotly"] = MagicMock()
@@ -41,6 +41,7 @@ def savefig_side_effect(*args, **kwargs):
 
 mock_plt.savefig.side_effect = savefig_side_effect
 sys.modules["matplotlib.pyplot"] = mock_plt
+mock_matplotlib.pyplot = mock_plt
 
 
 # Mock llmx TextGenerationConfig
@@ -68,9 +69,11 @@ def verify_structure():
     lida = Manager(text_gen=MagicMock())
 
     # Check delegates
-    assert lida.lida_app is not None
-    assert lida.summarizer_adapter is not None
-    assert lida.goal_generator_adapter is not None
+    assert lida.summarizer is not None
+    assert lida.goal is not None
+    assert lida.persona_generator is not None
+    assert lida.vizgen is not None
+    assert lida.executor is not None
 
     print("Manager structure verified.")
 
@@ -98,7 +101,7 @@ def verify_flow():
     goal = Goal(question="q", visualization="v", rationale="r")
 
     # Mock VizGeneratorAdapter.generate to return code
-    lida.viz_generator_adapter.generate = MagicMock(return_value=["import matplotlib.pyplot as plt\ndef plot(data):\n    return plt\nchart = plot(data)"])
+    lida.vizgen.generate = MagicMock(return_value=["import matplotlib.pyplot as plt\ndef plot(data):\n    return plt\nchart = plot(data)"])
 
     # Run visualize
     charts = lida.visualize(summary=summary, goal=goal, library="seaborn")

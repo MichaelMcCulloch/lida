@@ -23,10 +23,9 @@ chart = plot(data)
 """
 
 
-def _body(indent: int, *lines: str) -> List[str]:
-    """Indent each line by 4*indent spaces; returns a list of lines."""
-    prefix = " " * (4 * indent)
-    return [prefix + ln for ln in lines]
+def _body(*lines: str) -> List[str]:
+    """Indent each line by 4 spaces (1 level); returns a list of lines."""
+    return ["    " + ln for ln in lines]
 
 
 # Each rule: (regex, callable(match)→list of body lines)
@@ -34,13 +33,12 @@ Rule = tuple[str, Callable[[Match], List[str]]]
 
 
 def _histogram(m: Match) -> List[str]:
-    return _body(2, f"sns.histplot(data=data, x='{m.group(1)}', kde=True)")
+    return _body(f"sns.histplot(data=data, x='{m.group(1)}', kde=True)")
 
 
 def _bar_chart_univariate(m: Match) -> List[str]:
     col = m.group(1)
     return _body(
-        2,
         f"order = data['{col}'].value_counts().index[:20]",
         f"sns.countplot(data=data, x='{col}', order=order)",
         "plt.xticks(rotation=45)",
@@ -50,7 +48,6 @@ def _bar_chart_univariate(m: Match) -> List[str]:
 def _line_chart(m: Match) -> List[str]:
     y_col, x_col = m.group(1), m.group(2)
     return _body(
-        2,
         f"data['{x_col}'] = pd.to_datetime(data['{x_col}'], errors='coerce')",
         f"data = data.dropna(subset=['{x_col}'])",
         f"sns.lineplot(data=data, x='{x_col}', y='{y_col}')",
@@ -60,27 +57,26 @@ def _line_chart(m: Match) -> List[str]:
 
 def _scatter_hue(m: Match) -> List[str]:
     c1, c2, cat = m.group(1), m.group(2), m.group(3)
-    return _body(2, f"sns.scatterplot(data=data, x='{c1}', y='{c2}', hue='{cat}')")
+    return _body(f"sns.scatterplot(data=data, x='{c1}', y='{c2}', hue='{cat}')")
 
 
 def _bubble(m: Match) -> List[str]:
     c1, c2, c3 = m.group(1), m.group(2), m.group(3)
-    return _body(2, f"sns.scatterplot(data=data, x='{c1}', y='{c2}', size='{c3}', sizes=(20, 200), legend=True)")
+    return _body(f"sns.scatterplot(data=data, x='{c1}', y='{c2}', size='{c3}', sizes=(20, 200), legend=True)")
 
 
 def _scatter(m: Match) -> List[str]:
     c1, c2 = m.group(1), m.group(2)
-    return _body(2, f"sns.scatterplot(data=data, x='{c1}', y='{c2}')")
+    return _body(f"sns.scatterplot(data=data, x='{c1}', y='{c2}')")
 
 
 def _bar_chart_bivariate(m: Match) -> List[str]:
     val_c, cat_c = m.group(1), m.group(2)
-    return _body(2, f"sns.barplot(data=data, x='{cat_c}', y='{val_c}')", "plt.xticks(rotation=45)")
+    return _body(f"sns.barplot(data=data, x='{cat_c}', y='{val_c}')", "plt.xticks(rotation=45)")
 
 
 def _correlation_heatmap(_m: Match) -> List[str]:
     return _body(
-        2,
         "numeric_data = data.select_dtypes(include=[np.number])",
         "corr = numeric_data.corr()",
         "sns.heatmap(corr, annot=True, cmap='coolwarm', fmt='.2f')",
@@ -89,13 +85,12 @@ def _correlation_heatmap(_m: Match) -> List[str]:
 
 def _box_grouped(m: Match) -> List[str]:
     num_c, cat1, cat2 = m.group(1), m.group(2), m.group(3)
-    return _body(2, f"sns.boxplot(data=data, x='{cat1}', y='{num_c}', hue='{cat2}')", "plt.xticks(rotation=45)")
+    return _body(f"sns.boxplot(data=data, x='{cat1}', y='{num_c}', hue='{cat2}')", "plt.xticks(rotation=45)")
 
 
 def _stacked_bar(m: Match) -> List[str]:
     cat1, cat2 = m.group(1), m.group(2)
     return _body(
-        2,
         f"ct = pd.crosstab(data['{cat1}'], data['{cat2}'])",
         "ct.plot(kind='bar', stacked=True)",
         f"plt.xlabel('{cat1}')",
@@ -134,7 +129,7 @@ class HeuristicVizGenerator:
                 library,
             )
 
-        viz_type = goal.visualization.lower()
+        viz_type = goal.visualization
         body = None
 
         for pattern, fn in _RULES:
@@ -146,7 +141,6 @@ class HeuristicVizGenerator:
         if body is None:
             logger.warning("Could not parse visualization type: %s", goal.visualization)
             body = "\n".join(_body(
-                2,
                 f'plt.text(0.5, 0.5, "Could not generate chart for: {goal.visualization}", ha="center")',
             ))
 
